@@ -2,6 +2,9 @@
 /odoo19_clean/
 venv/
 
+# Session export (local only)
+/Godoo.json
+
 # Go build artifacts
 *.exe
 *.test
