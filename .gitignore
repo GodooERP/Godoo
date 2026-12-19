@@ -1,0 +1,47 @@
+# Python reference checkout and virtualenv (local only)
+/odoo19_clean/
+venv/
+
+# Go build artifacts
+*.exe
+*.test
+*.out
+/godoo
+/src/godoo
+/src/server
+/bin/
+vendor/
+
+# Test/coverage artifacts
+coverage.out
+*.prof
+*.pprof
+*.cov
+
+# Python caches (any stray .py tooling)
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Node (diagnostic tooling, if any)
+/node_modules/
+
+# Logs and temporary files
+*.log
+*.tmp
+*~
+*.swp
+*.swo
+
+# Local env / secrets
+.env
+.env.*
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+Desktop.ini
+*Zone.Identifier
+.idea/
+.vscode/
