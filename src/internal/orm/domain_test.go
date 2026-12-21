@@ -7,18 +7,18 @@ import (
 
 func domainEnv(t *testing.T) *Env {
 	t.Helper()
-	reg, err := Load(catalog(), []string{"sale"})
+	reg, err := LoadRegistry(catalog(), []string{"sale"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	env := NewEnv(reg)
-	env.Seed("res.partner", 1, Attrs{"name": "Ada Lovelace"})
-	env.Seed("res.partner", 2, Attrs{"name": "bob smith"})
-	env.Seed("sale.order", 10, Attrs{"partner_id": 1})
-	env.Seed("sale.order", 11, Attrs{"partner_id": 2})
-	env.Seed("sale.order.line", 20, Attrs{"order_id": 10, "qty": 2.0})
-	env.Seed("sale.order.line", 21, Attrs{"order_id": 10, "qty": 1.0})
-	env.Seed("sale.order.line", 22, Attrs{"order_id": 11, "qty": 9.0})
+	env := NewEnvironment(reg)
+	env.SeedRecord("res.partner", 1, Attrs{"name": "Ada Lovelace"})
+	env.SeedRecord("res.partner", 2, Attrs{"name": "bob smith"})
+	env.SeedRecord("sale.order", 10, Attrs{"partner_id": 1})
+	env.SeedRecord("sale.order", 11, Attrs{"partner_id": 2})
+	env.SeedRecord("sale.order.line", 20, Attrs{"order_id": 10, "qty": 2.0})
+	env.SeedRecord("sale.order.line", 21, Attrs{"order_id": 10, "qty": 1.0})
+	env.SeedRecord("sale.order.line", 22, Attrs{"order_id": 11, "qty": 9.0})
 	return env
 }
 
@@ -79,15 +79,15 @@ func TestDomainChildOf(t *testing.T) {
 			{Name: "parent_id", Type: "many2one", Attrs: Attrs{"comodel": "cat"}},
 		},
 	}}}
-	reg, err := Load(map[string]*Module{"cat": mod}, []string{"cat"})
+	reg, err := LoadRegistry(map[string]*Module{"cat": mod}, []string{"cat"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	env := NewEnv(reg)
-	env.Seed("cat", 1, Attrs{"name": "root"})
-	env.Seed("cat", 2, Attrs{"name": "mid", "parent_id": 1})
-	env.Seed("cat", 3, Attrs{"name": "leaf", "parent_id": 2})
-	env.Seed("cat", 4, Attrs{"name": "other"})
+	env := NewEnvironment(reg)
+	env.SeedRecord("cat", 1, Attrs{"name": "root"})
+	env.SeedRecord("cat", 2, Attrs{"name": "mid", "parent_id": 1})
+	env.SeedRecord("cat", 3, Attrs{"name": "leaf", "parent_id": 2})
+	env.SeedRecord("cat", 4, Attrs{"name": "other"})
 	got, err := env.SearchDomain("cat", []any{[]any{"id", "child_of", 1}})
 	if err != nil {
 		t.Fatal(err)

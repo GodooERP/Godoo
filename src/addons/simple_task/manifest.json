@@ -1,0 +1,6 @@
+{
+  "name": "simple_task",
+  "depends": ["base"],
+  "modules": ["simple_task"],
+  "package": "godoo/addons/simple_task"
+}

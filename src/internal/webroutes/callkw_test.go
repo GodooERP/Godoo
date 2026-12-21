@@ -64,6 +64,187 @@ func seedAndLogin(t *testing.T) (*Server, http.Handler, *http.Cookie, func() *or
 	return srv, mux, cookie, newEnv
 }
 
+// TestCallButtonPreferenceChangePassword covers the form object-button
+// endpoint (POST /web/dataset/call_button/<model>/<method>): OWL form
+// buttons post there, and a 404/non-JSON response surfaces in the client
+// as "Connection lost".
+func TestCallButtonPreferenceChangePassword(t *testing.T) {
+	_, mux, cookie, newEnv := seedAndLogin(t)
+	uid := newEnv().Store.Search("res.users", "login", "admin")[0]
+
+	// OWL shape: model/method in both path and params body.
+	rec := rpc(mux, "/web/dataset/call_button/res.users/preference_change_password", "call",
+		fmt.Sprintf(`{"model":"res.users","method":"preference_change_password","args":[[%d]],"kwargs":{"context":{}}}`, uid),
+		[]*http.Cookie{cookie})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("call_button status = %d (%s)", rec.Code, rec.Body.String())
+	}
+	var envelope struct {
+		Result map[string]any `json:"result"`
+		Error  map[string]any `json:"error"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &envelope); err != nil {
+		t.Fatalf("call_button non-JSON response: %v (%s)", err, rec.Body.String())
+	}
+	if envelope.Error != nil {
+		t.Fatalf("call_button error: %s", rec.Body.String())
+	}
+	if envelope.Result["res_model"] != "change.password.own" || envelope.Result["target"] != "new" {
+		t.Fatalf("call_button result = %v, want change.password.own wizard action", envelope.Result)
+	}
+	// clean_action must fill views (OWL does action.views.map(...)).
+	views, ok := envelope.Result["views"].([]any)
+	if !ok || len(views) != 1 {
+		t.Fatalf("call_button views = %v, want [[false form]]", envelope.Result["views"])
+	}
+	if pair, ok := views[0].([]any); !ok || len(pair) != 2 || pair[0] != false || pair[1] != "form" {
+		t.Fatalf("call_button views[0] = %v, want [false form]", views[0])
+	}
+
+	// Path-only shape: model/method taken from the URL path.
+	rec = rpc(mux, "/web/dataset/call_button/res.users/preference_change_password", "call",
+		fmt.Sprintf(`{"args":[[%d]],"kwargs":{}}`, uid),
+		[]*http.Cookie{cookie})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("path-only call_button status = %d (%s)", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), `"error"`) {
+		t.Fatalf("path-only call_button error: %s", rec.Body.String())
+	}
+}
+
+// TestWebReadGroupSelection covers grouped loading (kanban/list):
+// selection groups expand in declaration order with __count and, when
+// auto-unfolded, __records read through the unfold specification.
+func TestWebReadGroupSelection(t *testing.T) {
+	_, mux, cookie, newEnv := seedAndLogin(t)
+	env := newEnv()
+	for _, vals := range []orm.Attrs{
+		{"title": "B1", "state": "draft"},
+		{"title": "B2", "state": "draft"},
+		{"title": "B3", "state": "done"},
+		{"title": "B4"},
+	} {
+		if _, err := env.Create("test.book", vals); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := env.Flush(); err != nil {
+		t.Fatal(err)
+	}
+
+	result, _ := callKW(t, mux, cookie, "test.book", "web_read_group", "[]",
+		`{"domain":[],"groupby":["state"],"aggregates":["__count"],"auto_unfold":true,`+
+			`"unfold_read_specification":{"title":{}},"context":{"uid":1}}`)
+	top, ok := result.(map[string]any)
+	if !ok {
+		t.Fatalf("web_read_group result = %T %v", result, result)
+	}
+	if top["length"] != float64(3) {
+		t.Fatalf("length = %v, want 3", top["length"])
+	}
+	groups, ok := top["groups"].([]any)
+	if !ok || len(groups) != 3 {
+		t.Fatalf("groups = %v, want 3 groups", top["groups"])
+	}
+	want := []struct {
+		state string
+		count float64
+	}{
+		{"draft", 2}, {"done", 1},
+	}
+	for i, w := range want {
+		g := groups[i].(map[string]any)
+		if g["state"] != w.state || g["__count"] != w.count {
+			t.Fatalf("groups[%d] = %v, want state=%s count=%v", i, g, w.state, w.count)
+		}
+		records, ok := g["__records"].([]any)
+		if !ok || len(records) != int(w.count) {
+			t.Fatalf("groups[%d].__records = %v, want %v records", i, g["__records"], w.count)
+		}
+	}
+	// The unset-state book lands in the trailing false group.
+	last := groups[2].(map[string]any)
+	if last["state"] != false || last["__count"] != float64(1) {
+		t.Fatalf("last group = %v, want false group with count 1", last)
+	}
+}
+
+// TestFormattedReadGroupingSets covers the pivot endpoint: per-set
+// formatted groups with selection expansion, full-spec aggregate keys
+// and __extra_domain, plus the numeric aggregator in fields_get.
+func TestFormattedReadGroupingSets(t *testing.T) {
+	_, mux, cookie, newEnv := seedAndLogin(t)
+	env := newEnv()
+	author, err := env.Create("test.author", orm.Attrs{"name": "A1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, vals := range []orm.Attrs{
+		{"title": "B1", "state": "draft", "pages": 10, "author_id": author},
+		{"title": "B2", "state": "draft", "pages": 5},
+		{"title": "B3", "state": "done", "pages": 7, "author_id": author},
+		{"title": "B4", "pages": 3, "author_id": author},
+	} {
+		if _, err := env.Create("test.book", vals); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := env.Flush(); err != nil {
+		t.Fatal(err)
+	}
+
+	// fields_get advertises the numeric aggregator pivot measures need.
+	fg, _ := callKW(t, mux, cookie, "test.book", "fields_get", "[]", "{}")
+	pages := fg.(map[string]any)["pages"].(map[string]any)
+	if pages["aggregator"] != "sum" {
+		t.Fatalf("pages aggregator = %v, want sum", pages["aggregator"])
+	}
+
+	result, _ := callKW(t, mux, cookie, "test.book", "formatted_read_grouping_sets", "[]",
+		`{"domain":[],"grouping_sets":[["state"],["author_id","state"],[]],`+
+			`"aggregates":["pages:sum","__count"],"context":{"uid":1}}`)
+	sets, ok := result.([]any)
+	if !ok || len(sets) != 3 {
+		t.Fatalf("grouping sets = %T %v, want 3 sets", result, result)
+	}
+	byState := sets[0].([]any)
+	if len(byState) != 3 {
+		t.Fatalf("state groups = %v, want draft/done/false", byState)
+	}
+	draft := byState[0].(map[string]any)
+	if draft["state"] != "draft" || draft["__count"] != float64(2) || draft["pages:sum"] != float64(15) {
+		t.Fatalf("draft group = %v", draft)
+	}
+	if dom, ok := draft["__extra_domain"].([]any); !ok || len(dom) != 1 {
+		t.Fatalf("draft __extra_domain = %v", draft["__extra_domain"])
+	}
+	cells := sets[1].([]any)
+	foundCell := false
+	for _, c := range cells {
+		cell := c.(map[string]any)
+		if cell["state"] == "draft" {
+			if pair, ok := cell["author_id"].([]any); ok && len(pair) == 2 && pair[0] == float64(author) {
+				foundCell = true
+				if cell["pages:sum"] != float64(10) {
+					t.Fatalf("author/draft cell pages:sum = %v, want 10", cell["pages:sum"])
+				}
+			}
+		}
+	}
+	if !foundCell {
+		t.Fatalf("no author+draft cell in %v", cells)
+	}
+	total := sets[2].([]any)
+	if len(total) != 1 {
+		t.Fatalf("grand-total groups = %v, want 1", total)
+	}
+	grand := total[0].(map[string]any)
+	if grand["__count"] != float64(4) || grand["pages:sum"] != float64(25) {
+		t.Fatalf("grand total = %v, want count 4 sum 25", grand)
+	}
+}
+
 func TestCallKWRequiresAuth(t *testing.T) {
 	_, mux, _, _ := seedAndLogin(t)
 	rec := rpc(mux, "/web/dataset/call_kw", "call",
@@ -80,6 +261,19 @@ func TestCallKWFieldsAndSearchRead(t *testing.T) {
 	fields := result.(map[string]any)
 	if _, ok := fields["login"]; !ok {
 		t.Fatal("fields_get must contain login")
+	}
+	// Python field descriptions carry "name"; the web client relies on
+	// field.name (e.g. kanban canMoveRecords reads fields[name]).
+	if login, ok := fields["login"].(map[string]any); !ok || login["name"] != "login" {
+		t.Fatalf("fields_get login def = %v, want name=login", fields["login"])
+	}
+	if idDef, ok := fields["id"].(map[string]any); !ok || idDef["name"] != "id" {
+		t.Fatalf("fields_get id def = %v, want name=id", fields["id"])
+	}
+	// Stored fields are groupable (graph model drops non-groupable
+	// groupby fields before querying).
+	if login, ok := fields["login"].(map[string]any); !ok || login["groupable"] != true {
+		t.Fatalf("fields_get login groupable = %v, want true", fields["login"])
 	}
 	if _, leaked := fields["password"]; leaked {
 		t.Fatal("fields_get must not expose password")

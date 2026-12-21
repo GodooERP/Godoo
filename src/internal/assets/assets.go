@@ -94,7 +94,7 @@ func DefaultRealDirs() (webDir, baseDir string) {
 		return "", ""
 	}
 	srcDir := filepath.Dir(filepath.Dir(filepath.Dir(thisFile))) // src/
-	return filepath.Join(srcDir, "addons/web/static"), filepath.Join(srcDir, "addons/base/static")
+	return filepath.Join(srcDir, "internal/addons/web/static"), filepath.Join(srcDir, "internal/addons/base/static")
 }
 
 // --- resolving ---
@@ -267,6 +267,25 @@ func (p *Provider) BundleCSS(name string) ([]byte, error) {
 	p.cache[key] = out
 	p.mu.Unlock()
 	return out, nil
+}
+
+// BundleKinds reports whether a bundle resolves to any JS (or XML
+// template) files and/or any CSS/SCSS files. Used by the /web/bundle
+// descriptor endpoint to advertise generated bundle URLs.
+func (p *Provider) BundleKinds(name string) (hasJS, hasCSS bool, err error) {
+	files, err := p.resolve(name, map[string]bool{})
+	if err != nil {
+		return false, false, err
+	}
+	for _, f := range files {
+		switch {
+		case strings.HasSuffix(f, ".js"), strings.HasSuffix(f, ".xml"):
+			hasJS = true
+		case strings.HasSuffix(f, ".css"), strings.HasSuffix(f, ".scss"):
+			hasCSS = true
+		}
+	}
+	return hasJS, hasCSS, nil
 }
 
 func (p *Provider) generateJS(name string) ([]byte, error) {

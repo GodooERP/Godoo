@@ -6,7 +6,7 @@ import (
 )
 
 func TestCreateGetDestroy(t *testing.T) {
-	s := New(time.Minute)
+	s := NewMemoryStore(time.Minute)
 	sess := s.Create()
 	if sess.ID == "" || sess.CSRF == "" {
 		t.Fatal("session must have id and csrf secret")
@@ -25,7 +25,7 @@ func TestCreateGetDestroy(t *testing.T) {
 }
 
 func TestAuthenticateBindAndExpiry(t *testing.T) {
-	s := New(time.Minute)
+	s := NewMemoryStore(time.Minute)
 	now := time.Now()
 	s.nowFunc = func() time.Time { return now }
 

@@ -3,19 +3,19 @@ package simpletask
 import (
 	"testing"
 
-	"godoo/addons/base"
+	"godoo/internal/addons/base"
 	"godoo/internal/orm"
 )
 
 func testEnv(t *testing.T) *orm.Env {
 	t.Helper()
-	reg, err := orm.Load(map[string]*orm.Module{
+	reg, err := orm.LoadRegistry(map[string]*orm.Module{
 		"base": base.Module(), "simple_task": Module(),
 	}, []string{"base", "simple_task"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	return orm.NewEnv(reg)
+	return orm.NewEnvironment(reg)
 }
 
 func TestComputes(t *testing.T) {

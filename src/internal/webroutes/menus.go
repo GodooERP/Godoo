@@ -148,7 +148,7 @@ func (s *Server) handleLoadMenus(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
-	_ = json.NewEncoder(w).Encode(buildWebMenus(s.NewEnv()))
+	_ = json.NewEncoder(w).Encode(buildWebMenus(s.NewEnvironment()))
 }
 
 func (s *Server) handleWebManifest(w http.ResponseWriter, r *http.Request) {

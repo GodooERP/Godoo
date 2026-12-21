@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"godoo/addons/base"
+	"godoo/internal/addons/base"
 	"godoo/internal/config"
 	"godoo/internal/orm"
 	"godoo/internal/session"
@@ -30,6 +30,8 @@ func testRelModule() *orm.Module {
 			Fields: []orm.FieldDef{
 				orm.Char("title", nil),
 				orm.Many2one("author_id", "test.author", nil),
+				{Name: "state", Type: "selection", Attrs: orm.Attrs{"selection": []string{"draft", "done"}}},
+				{Name: "pages", Type: "integer", Attrs: orm.Attrs{"default": 0}},
 			},
 		},
 		{
@@ -41,19 +43,19 @@ func testRelModule() *orm.Module {
 
 func testServer(t *testing.T) (*Server, func() *orm.Env) {
 	t.Helper()
-	reg, err := orm.Load(map[string]*orm.Module{
+	reg, err := orm.LoadRegistry(map[string]*orm.Module{
 		"base": base.Module(), "testrel": testRelModule(),
 	}, []string{"base", "testrel"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	mem := orm.NewMemoryStore()
-	newEnv := func() *orm.Env { return orm.NewEnvWithStore(reg, mem) }
+	newEnv := func() *orm.Env { return orm.NewEnvironmentWithStore(reg, mem) }
 	if err := SeedAdmin(newEnv()); err != nil {
 		t.Fatal(err)
 	}
 	cfg := &config.Config{DBName: "godoo_backend", HTTPPort: 8070}
-	srv, err := New(cfg, reg, session.New(session.DefaultTTL), newEnv)
+	srv, err := New(cfg, reg, session.NewMemoryStore(session.DefaultTTL), newEnv)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -186,6 +188,9 @@ func TestLoginFlowAndSessionRPC(t *testing.T) {
 	rec = rpc(mux, "/web/session/get_session_info", "call", `{}`, []*http.Cookie{authed})
 	if !strings.Contains(rec.Body.String(), `"username":"admin"`) {
 		t.Fatalf("authed get_session_info: %s", rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), `"support_url":"https://github.com/lucyjones2059/Godoo"`) {
+		t.Fatalf("support_url must point at the Godoo repo: %s", rec.Body.String())
 	}
 
 	// 7. destroy → subsequent get_session_info denied.

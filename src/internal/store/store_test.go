@@ -94,7 +94,7 @@ func testModule() *orm.Module {
 
 func mustRegistry(t *testing.T) *orm.Registry {
 	t.Helper()
-	reg, err := orm.Load(map[string]*orm.Module{"pgtest": testModule()}, []string{"pgtest"})
+	reg, err := orm.LoadRegistry(map[string]*orm.Module{"pgtest": testModule()}, []string{"pgtest"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -104,7 +104,7 @@ func mustRegistry(t *testing.T) *orm.Registry {
 func TestPGCRUDComputeRoundTrip(t *testing.T) {
 	_, pool := setupPG(t)
 	reg := mustRegistry(t)
-	env := orm.NewEnvWithStore(reg, store.NewPGStore(pool))
+	env := orm.NewEnvironmentWithStore(reg, store.NewPGStore(pool))
 
 	oid, err := env.Create("sale.order", orm.Attrs{})
 	if err != nil {
@@ -131,7 +131,7 @@ func TestPGCRUDComputeRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer pool2.Close()
-	env2 := orm.NewEnvWithStore(reg, store.NewPGStore(pool2))
+	env2 := orm.NewEnvironmentWithStore(reg, store.NewPGStore(pool2))
 	if got := env2.Read("sale.order", oid, "amount_total"); got != 25.0 {
 		t.Fatalf("after reconnect amount_total = %v, want 25", got)
 	}
@@ -178,7 +178,7 @@ func TestPGTransactionRollbackAndCommit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	envTx := orm.NewEnvWithStore(reg, txStore)
+	envTx := orm.NewEnvironmentWithStore(reg, txStore)
 	ghost, err := envTx.Create("sale.order", orm.Attrs{})
 	if err != nil {
 		t.Fatal(err)
@@ -186,7 +186,7 @@ func TestPGTransactionRollbackAndCommit(t *testing.T) {
 	if err := rollback(); err != nil {
 		t.Fatal(err)
 	}
-	env := orm.NewEnvWithStore(reg, pg)
+	env := orm.NewEnvironmentWithStore(reg, pg)
 	if _, ok := env.Store.Get("sale.order", ghost); ok {
 		t.Fatal("rolled-back record must not be visible")
 	}
@@ -196,7 +196,7 @@ func TestPGTransactionRollbackAndCommit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	envTx2 := orm.NewEnvWithStore(reg, txStore2)
+	envTx2 := orm.NewEnvironmentWithStore(reg, txStore2)
 	real, err := envTx2.Create("sale.order", orm.Attrs{})
 	if err != nil {
 		t.Fatal(err)

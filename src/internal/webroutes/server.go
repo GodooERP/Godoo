@@ -14,8 +14,8 @@ import (
 	"net/http"
 	"strings"
 
-	"godoo/addons/base"
-	"godoo/addons/web"
+	"godoo/internal/addons/base"
+	"godoo/internal/addons/web"
 	"godoo/internal/assets"
 	"godoo/internal/auth"
 	"godoo/internal/config"
@@ -30,8 +30,8 @@ var loginTemplate string
 type Server struct {
 	Cfg      *config.Config
 	Registry *orm.Registry
-	Sessions *session.Store
-	NewEnv   func() *orm.Env
+	Sessions session.Store
+	NewEnvironment func() *orm.Env
 	// BeginTx, when set, runs each mutating RPC in one transaction
 	// (commit on success, rollback on error). Nil = autocommit env.
 	BeginTx func() (*orm.Env, func() error, func() error, error)
@@ -44,7 +44,7 @@ type Server struct {
 }
 
 // New builds a Server. staticFS is rooted at the web static directory.
-func New(cfg *config.Config, reg *orm.Registry, sessions *session.Store, newEnv func() *orm.Env) (*Server, error) {
+func New(cfg *config.Config, reg *orm.Registry, sessions session.Store, newEnv func() *orm.Env) (*Server, error) {
 	tmpl, err := template.New("login").Parse(loginTemplate)
 	if err != nil {
 		return nil, err
@@ -57,7 +57,7 @@ func New(cfg *config.Config, reg *orm.Registry, sessions *session.Store, newEnv 
 	if err != nil {
 		return nil, err
 	}
-	return &Server{Cfg: cfg, Registry: reg, Sessions: sessions, NewEnv: newEnv,
+	return &Server{Cfg: cfg, Registry: reg, Sessions: sessions, NewEnvironment: newEnv,
 		loginTmpl: tmpl, staticFS: staticFS, baseStaticFS: baseStaticFS}, nil
 }
 
@@ -75,10 +75,17 @@ func (s *Server) Register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /web/session/logout", s.handleLogout)
 	mux.HandleFunc("POST /web/dataset/call_kw", s.handleCallKW)
 	mux.HandleFunc("POST /web/dataset/call_kw/{rest...}", s.handleCallKW)
+	// Form object buttons (type="object") post to call_button, not
+	// call_kw (Python DataSet.call_button: call_kw dispatch + clean_action
+	// on dict results). Same handler: OWL sends model/method both in the
+	// path and the params body.
+	mux.HandleFunc("POST /web/dataset/call_button", s.handleCallKW)
+	mux.HandleFunc("POST /web/dataset/call_button/{rest...}", s.handleCallKW)
 	mux.HandleFunc("GET /web/webclient/load_menus", s.handleLoadMenus)
 	mux.HandleFunc("GET /web/webclient/translations", s.handleTranslations)
 	mux.HandleFunc("GET /web/manifest.webmanifest", s.handleWebManifest)
 	mux.HandleFunc("GET /web/assets/{file}", s.handleAssetBundle)
+	mux.HandleFunc("GET /web/bundle/{bundle}", s.handleBundle)
 	mux.HandleFunc("POST /web/action/load", s.handleActionLoad)
 	mux.HandleFunc("POST /web/action/load_breadcrumbs", s.handleLoadBreadcrumbs)
 	mux.HandleFunc("POST /web/webclient/version_info", s.handleVersionInfo)
@@ -159,7 +166,7 @@ func (s *Server) authedSession(r *http.Request) (*session.Session, orm.Attrs, in
 	if !ok || sess.UID == 0 {
 		return nil, nil, 0, false
 	}
-	env := s.NewEnv()
+	env := s.NewEnvironment()
 	user, exists := env.Store.Get("res.users", sess.UID)
 	if !exists {
 		s.Sessions.Destroy(sess.ID)

@@ -1,9 +1,10 @@
 // Package session provides server-side sessions for the Godoo web layer,
 // mirroring Odoo's model (o.d. http.Session): an opaque session_id cookie
 // maps to server-side state with a sliding inactivity expiry (default
-// 7 days, Odoo's SESSION_LIFETIME). v1 is in-memory (single process;
-// restart loses sessions) — a PostgreSQL-backed store can replace this
-// without changing callers.
+// 7 days, Odoo's SESSION_LIFETIME).
+//
+// Store implementations: MemoryStore (single process, lost on restart;
+// tests/dev) and RedisStore (redis_store.go, survives server restarts).
 package session
 
 import (
@@ -29,20 +30,42 @@ type Session struct {
 	ExpiresAt   time.Time
 }
 
-// Store is a goroutine-safe in-memory session store with sliding expiry.
-type Store struct {
+// Store is the session persistence contract. Implementations must be
+// goroutine-safe. Expiry is lazy: Get on an expired session reports a
+// miss.
+type Store interface {
+	// Create makes a new anonymous session (for CSRF on the login page).
+	Create() *Session
+	// Get returns a live session by id.
+	Get(id string) (*Session, bool)
+	// Touch slides the expiry forward (Odoo session.touch()).
+	Touch(id string)
+	// AuthenticateBind creates a fresh authenticated session for uid
+	// (privilege change: callers destroy the pre-login session — sid
+	// rotation).
+	AuthenticateBind(uid int, login, dbname, fingerprint string) *Session
+	// SetAuthLogin remembers a login attempt for form prefill.
+	SetAuthLogin(id, login string)
+	// Destroy removes a session (logout).
+	Destroy(id string)
+}
+
+// MemoryStore is a goroutine-safe in-memory Store with sliding expiry.
+type MemoryStore struct {
 	mu      sync.Mutex
 	byID    map[string]*Session
 	ttl     time.Duration
 	nowFunc func() time.Time
 }
 
-// New creates a store with the given inactivity TTL.
-func New(ttl time.Duration) *Store {
+var _ Store = (*MemoryStore)(nil)
+
+// NewMemoryStore creates an in-memory store with the given inactivity TTL.
+func NewMemoryStore(ttl time.Duration) *MemoryStore {
 	if ttl <= 0 {
 		ttl = DefaultTTL
 	}
-	return &Store{byID: map[string]*Session{}, ttl: ttl, nowFunc: time.Now}
+	return &MemoryStore{byID: map[string]*Session{}, ttl: ttl, nowFunc: time.Now}
 }
 
 func randomID() string {
@@ -52,7 +75,7 @@ func randomID() string {
 }
 
 // Create makes a new anonymous session (for CSRF on the login page).
-func (s *Store) Create() *Session {
+func (s *MemoryStore) Create() *Session {
 	now := s.nowFunc()
 	sess := &Session{
 		ID:        randomID(),
@@ -67,7 +90,7 @@ func (s *Store) Create() *Session {
 }
 
 // Get returns a live session by id, lazily evicting expired ones.
-func (s *Store) Get(id string) (*Session, bool) {
+func (s *MemoryStore) Get(id string) (*Session, bool) {
 	if id == "" {
 		return nil, false
 	}
@@ -85,7 +108,7 @@ func (s *Store) Get(id string) (*Session, bool) {
 }
 
 // Touch slides the expiry forward (Odoo session.touch()).
-func (s *Store) Touch(id string) {
+func (s *MemoryStore) Touch(id string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if sess, ok := s.byID[id]; ok {
@@ -95,7 +118,7 @@ func (s *Store) Touch(id string) {
 
 // AuthenticateBind creates a fresh authenticated session for uid
 // (privilege change: callers destroy the pre-login session — sid rotation).
-func (s *Store) AuthenticateBind(uid int, login, dbname, fingerprint string) *Session {
+func (s *MemoryStore) AuthenticateBind(uid int, login, dbname, fingerprint string) *Session {
 	sess := s.Create()
 	sess.UID = uid
 	sess.Login = login
@@ -105,7 +128,7 @@ func (s *Store) AuthenticateBind(uid int, login, dbname, fingerprint string) *Se
 }
 
 // SetAuthLogin remembers a login attempt for form prefill.
-func (s *Store) SetAuthLogin(id, login string) {
+func (s *MemoryStore) SetAuthLogin(id, login string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if sess, ok := s.byID[id]; ok {
@@ -114,7 +137,7 @@ func (s *Store) SetAuthLogin(id, login string) {
 }
 
 // Destroy removes a session (logout).
-func (s *Store) Destroy(id string) {
+func (s *MemoryStore) Destroy(id string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	delete(s.byID, id)

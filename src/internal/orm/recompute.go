@@ -14,12 +14,7 @@ package orm
 import (
 	"fmt"
 	"sort"
-	"time"
 )
-
-func nowUTC() string {
-	return time.Now().UTC().Format("2006-01-02 15:04:05")
-}
 
 // Search returns ids of model where field == val (used to follow one2many).
 func (e *Env) Search(model, field string, val any) []int {
@@ -157,7 +152,7 @@ func (e *Env) Write(model string, ids []int, vals Attrs) error {
 			}
 		}
 	}
-	e.queueChecks(model, keysOf(vals), ids)
+	e.queueConstraints(model, stringKeys(vals), ids)
 	return nil
 }
 
@@ -223,7 +218,7 @@ func (e *Env) Create(model string, vals Attrs) (int, error) {
 			e.enqueue(fieldKey{model, fn}, []int{id})
 		}
 	}
-	e.queueChecks(model, keysOf(rec), []int{id})
+	e.queueConstraints(model, stringKeys(rec), []int{id})
 	return id, nil
 }
 
@@ -290,7 +285,7 @@ func (e *Env) Flush() error {
 			return err
 		}
 	}
-	return e.runChecks()
+	return e.runConstraints()
 }
 
 // recompute runs the compute method once for the whole batch. By convention
@@ -309,7 +304,7 @@ func (e *Env) recompute(k fieldKey, ids []int) error {
 		return fmt.Errorf("%s.%s has no compute method", k.Model, k.Field)
 	}
 	e.Computes = append(e.Computes, fmt.Sprintf("%s.%s%v", k.Model, k.Field, ids))
-	res, err := e.Call(k.Model, ids, method)
+	res, err := e.Invoke(k.Model, ids, method)
 	if err != nil {
 		return err
 	}
@@ -333,7 +328,7 @@ func (e *Env) recompute(k fieldKey, ids []int) error {
 	}
 	if len(changed) > 0 { // cascade only when the value really changed
 		e.mark(k.Model, k.Field, changed)
-		e.queueChecks(k.Model, []string{k.Field}, changed)
+		e.queueConstraints(k.Model, []string{k.Field}, changed)
 	}
 	return nil
 }

@@ -29,6 +29,10 @@ type Config struct {
 	// AdminPasswd is parsed for console.conf compatibility (Odoo master
 	// password); the single-database boot flow does not currently use it.
 	AdminPasswd string
+	// Redis connection for the session store (see internal/session).
+	RedisHost     string
+	RedisPort     int
+	RedisPassword string
 	// Raw holds unknown config-file options, stored as-is (like Odoo).
 	Raw map[string]string
 	// Warnings collected while loading (e.g. unknown options).
@@ -44,6 +48,8 @@ func Defaults() *Config {
 		DBPort:     5432,
 		LogLevel:   "info",
 		DBTemplate: "template0",
+		RedisHost:  "127.0.0.1",
+		RedisPort:  6379,
 		Raw:        map[string]string{},
 	}
 }
@@ -56,6 +62,7 @@ var knownKeys = map[string]bool{
 	"log_level": true, "logrotate": true, "csv_internal_sep": true,
 	"data_dir": true, "server_wide_modules": true, "without_demo": true,
 	"with_demo": true,
+	"redis_host": true, "redis_port": true, "redis_password": true,
 }
 
 // flagName → canonical apply key.
@@ -71,6 +78,8 @@ var flagCanonical = map[string]string{
 	"log_level": "log_level", "log-level": "log_level",
 	"addons_path": "addons_path", "addons-path": "addons_path",
 	"admin_passwd": "admin_passwd",
+	"redis_host": "redis_host", "redis_port": "redis_port",
+	"redis_password": "redis_password",
 }
 
 // Load parses args (CLI), then the config file, then applies explicitly-set
@@ -90,9 +99,13 @@ func Load(args []string) (*Config, error) {
 		cliLogLevel    string
 		cliAddonsPath  string
 		cliAdminPasswd string
+		cliRedisHost     string
+		cliRedisPort     int
+		cliRedisPassword string
 	)
 	cliHTTPPort = cfg.HTTPPort
 	cliDBPort = cfg.DBPort
+	cliRedisPort = cfg.RedisPort
 
 	fs := flag.NewFlagSet("godoo", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
@@ -117,6 +130,9 @@ func Load(args []string) (*Config, error) {
 	fs.StringVar(&cliAddonsPath, "addons_path", "", "addons path (comma-separated, stored for compatibility)")
 	fs.StringVar(&cliAddonsPath, "addons-path", "", "addons path (stored for compatibility)")
 	fs.StringVar(&cliAdminPasswd, "admin_passwd", "", "admin password (parsed, unused)")
+	fs.StringVar(&cliRedisHost, "redis_host", "", "redis host (session store)")
+	fs.IntVar(&cliRedisPort, "redis_port", cfg.RedisPort, "redis port (session store)")
+	fs.StringVar(&cliRedisPassword, "redis_password", "", "redis password (session store)")
 
 	if err := fs.Parse(args); err != nil {
 		return nil, err
@@ -185,6 +201,15 @@ func Load(args []string) (*Config, error) {
 	if set["admin_passwd"] {
 		cfg.AdminPasswd = cliAdminPasswd
 	}
+	if set["redis_host"] {
+		cfg.RedisHost = cliRedisHost
+	}
+	if set["redis_port"] {
+		cfg.RedisPort = cliRedisPort
+	}
+	if set["redis_password"] {
+		cfg.RedisPassword = cliRedisPassword
+	}
 
 	if err := cfg.validate(); err != nil {
 		return nil, err
@@ -206,6 +231,9 @@ func (c *Config) validate() error {
 	}
 	if c.DBPort < 1 || c.DBPort > 65535 {
 		return fmt.Errorf("invalid db_port %d", c.DBPort)
+	}
+	if c.RedisPort < 1 || c.RedisPort > 65535 {
+		return fmt.Errorf("invalid redis_port %d", c.RedisPort)
 	}
 	if c.DBUser == "" {
 		return fmt.Errorf("db_user is required (set it in console.conf or with -r/--db_user)")
@@ -324,6 +352,16 @@ func (c *Config) loadFile(path string) error {
 			c.AddonsPath = splitList(value)
 		case "admin_passwd":
 			c.AdminPasswd = value
+		case "redis_host":
+			c.RedisHost = value
+		case "redis_port":
+			n, err := strconv.Atoi(value)
+			if err != nil {
+				return fmt.Errorf("invalid redis_port %q in %s", value, path)
+			}
+			c.RedisPort = n
+		case "redis_password":
+			c.RedisPassword = value
 		default:
 			// logrotate, csv_internal_sep, data_dir, with/without_demo,
 			// server_wide_modules: accepted and stored in Raw.

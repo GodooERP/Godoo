@@ -39,7 +39,7 @@ func withEnvResult(s *Server, uid int, fn func(env *orm.Env) (any, error)) (any,
 		}
 		return res, nil
 	}
-	env := s.NewEnv()
+	env := s.NewEnvironment()
 	env.UID = uid
 	return fn(env)
 }
@@ -69,10 +69,27 @@ func (s *Server) handleCallKW(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	params.Kwargs = nonNilMap(params.Kwargs)
+	// Path-style calls (/web/dataset/call_kw/<model>/<method>): fill any
+	// model/method the body omitted from the URL path.
+	if params.Model == "" || params.Method == "" {
+		if parts := strings.SplitN(r.PathValue("rest"), "/", 2); len(parts) == 2 {
+			if params.Model == "" {
+				params.Model = parts[0]
+			}
+			if params.Method == "" {
+				params.Method = parts[1]
+			}
+		}
+	}
 
 	result, err := withEnvResult(s, uid, func(env *orm.Env) (any, error) {
 		return s.dispatchCallKW(env, params)
 	})
+	if err == nil && strings.HasPrefix(r.URL.Path, "/web/dataset/call_button") {
+		// Mirror Python DataSet.call_button: clean_action on dict
+		// results (fills views for act_window dicts), False otherwise.
+		result, err = cleanCallButtonResult(result)
+	}
 	if err != nil {
 		if re, ok := err.(*rpcErr); ok {
 			writeRPCError(w, req.ID, re.name, re.msg)
@@ -82,6 +99,67 @@ func (s *Server) handleCallKW(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeRPCResult(w, req.ID, result)
+}
+
+// cleanCallButtonResult mirrors Python's clean_action for call_button
+// dict results: default the action type, and generate "views" from
+// view_mode/view_id for act_window dicts that lack it (the OWL action
+// service unconditionally calls action.views.map(...)). Non-dict
+// results become False, which the client treats as "close".
+func cleanCallButtonResult(result any) (any, error) {
+	action, ok := result.(map[string]any)
+	if !ok {
+		return false, nil
+	}
+	typ, _ := action["type"].(string)
+	if typ == "" {
+		action["type"] = "ir.actions.act_window_close"
+		return action, nil
+	}
+	if typ != "ir.actions.act_window" {
+		return action, nil
+	}
+	if views, ok := action["views"]; ok && views != nil {
+		return action, nil
+	}
+	viewMode, _ := action["view_mode"].(string)
+	if viewMode == "" {
+		viewMode = "form"
+	}
+	var viewID any = false
+	switch v := action["view_id"].(type) {
+	case []any:
+		if len(v) > 0 {
+			viewID = v[0]
+		}
+	case int:
+		if v != 0 {
+			viewID = v
+		}
+	case int64:
+		if v != 0 {
+			viewID = v
+		}
+	case float64:
+		if v != 0 {
+			viewID = int(v)
+		}
+	}
+	modes := strings.Split(viewMode, ",")
+	if len(modes) > 1 {
+		if viewID != false {
+			return nil, &rpcErr{"builtins.ValueError",
+				"Non-db action dictionaries should provide either multiple view modes or a single view mode and an optional view id."}
+		}
+		views := make([]any, 0, len(modes))
+		for _, mode := range modes {
+			views = append(views, []any{false, strings.TrimSpace(mode)})
+		}
+		action["views"] = views
+		return action, nil
+	}
+	action["views"] = []any{[]any{viewID, strings.TrimSpace(modes[0])}}
+	return action, nil
 }
 
 func nonNilMap(m map[string]any) map[string]any {
@@ -179,6 +257,12 @@ func (s *Server) dispatchCallKW(env *orm.Env, p callKWParams) (any, error) {
 		return s.rpcCopy(env, model, p)
 	case "web_search_read":
 		return s.rpcWebSearchRead(env, model, p)
+	case "web_read_group":
+		return s.rpcWebReadGroup(env, model, p)
+	case "formatted_read_group":
+		return s.rpcFormattedReadGroup(env, model, p)
+	case "formatted_read_grouping_sets":
+		return s.rpcFormattedReadGroupingSets(env, model, p)
 	case "web_read":
 		return s.rpcWebRead(env, model, p)
 	case "web_save":
@@ -216,7 +300,7 @@ func (s *Server) dispatchCallKW(env *orm.Env, p callKWParams) (any, error) {
 					rest = p.Args[1:]
 				}
 			}
-			res, err := env.Call(model, ids, p.Method, anysToArgs(rest)...)
+			res, err := env.Invoke(model, ids, p.Method, anysToArgs(rest)...)
 			if err != nil {
 				return nil, err
 			}
@@ -231,7 +315,7 @@ func (s *Server) dispatchCallKW(env *orm.Env, p callKWParams) (any, error) {
 }
 
 func methodExists(m *orm.Model, method string) bool {
-	return len(m.MethodModules(method)) > 0
+	return len(m.MethodChain(method)) > 0
 }
 
 func anysToArgs(v []any) []any { return v }
@@ -412,7 +496,7 @@ func fieldsGet(reg *orm.Registry, model string) map[string]any {
 	out := map[string]any{}
 	m := reg.Models[model]
 	out["id"] = map[string]any{
-		"type": "integer", "string": "ID", "help": "", "required": false,
+		"name": "id", "type": "integer", "string": "ID", "help": "", "required": false,
 		"readonly": true, "store": true, "domain": []any{},
 	}
 	for _, fn := range m.FieldOrder() {
@@ -421,7 +505,10 @@ func fieldsGet(reg *orm.Registry, model string) map[string]any {
 		}
 		fd := m.Fields[fn]
 		def := map[string]any{
-			"type": fd.Type, "string": fieldTitle(fn), "help": "",
+			// Python's field descriptions include "name" (see
+			// _description_name); the web client relies on field.name
+			// being set (e.g. kanban canMoveRecords grouping).
+			"name": fn, "type": fd.Type, "string": fieldTitle(fn), "help": "",
 			"required": false, "readonly": false, "store": true,
 			"domain": []any{},
 		}
@@ -434,13 +521,70 @@ func fieldsGet(reg *orm.Registry, model string) map[string]any {
 		if v, ok := fd.Attrs["store"].(bool); ok {
 			def["store"] = v
 		}
+		if v, ok := fd.Attrs["string"].(string); ok && v != "" {
+			def["string"] = v
+		}
 		if v, ok := fd.Attrs["selection"]; ok {
-			def["selection"] = v
+			def["selection"] = selectionPairs(v)
 		}
 		if v, ok := fd.Attrs["comodel"].(string); ok {
 			def["relation"] = v
 		}
+		if v, ok := fd.Attrs["depends"]; ok {
+			def["depends"] = v
+		}
+		// Python numeric fields default to aggregator "sum" (see
+		// _description_aggregator); pivot/graph measures are built from
+		// fields carrying an aggregator.
+		switch fd.Type {
+		case "integer", "float", "monetary":
+			def["aggregator"] = "sum"
+		}
+		if v, ok := fd.Attrs["aggregator"].(string); ok && v != "" {
+			def["aggregator"] = v
+		}
+		// Python _description_groupable/_description_sortable shortcut:
+		// stored column fields are groupable/sortable. The graph model
+		// drops groupby fields whose groupable is falsy, so this must
+		// default to true for stored fields.
+		stored := true
+		if v, ok := fd.Attrs["store"].(bool); ok && !v {
+			stored = false
+		}
+		def["groupable"] = stored
+		def["sortable"] = stored
+		if v, ok := fd.Attrs["groupable"].(bool); ok {
+			def["groupable"] = v
+		}
+		if v, ok := fd.Attrs["sortable"].(bool); ok {
+			def["sortable"] = v
+		}
 		out[fn] = def
+	}
+	return out
+}
+
+// selectionPairs normalizes a selection attribute to Python's
+// fields_get format: [[value, label], ...]. Plain []string values
+// become [value, value] pairs.
+func selectionPairs(v any) any {
+	var out []any
+	switch sel := v.(type) {
+	case []string:
+		for _, value := range sel {
+			out = append(out, []any{value, value})
+		}
+	case []any:
+		for _, entry := range sel {
+			switch e := entry.(type) {
+			case string:
+				out = append(out, []any{e, e})
+			case []any:
+				out = append(out, e)
+			}
+		}
+	default:
+		return v
 	}
 	return out
 }
@@ -522,7 +666,7 @@ func (s *Server) onchange(env *orm.Env, model string, p callKWParams) (any, erro
 		if len(ids) == 0 {
 			ids = []int{0}
 		}
-		res, err := env.Call(model, ids, method, values)
+		res, err := env.Invoke(model, ids, method, values)
 		if err != nil {
 			return nil, err
 		}

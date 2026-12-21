@@ -158,4 +158,22 @@ var defaultBundles = map[string][]Entry{
 	"web.assets_emoji": bundleList(
 		file("web/static/src/core/emoji_picker/emoji_data.js"),
 	),
+	"web.assets_backend_lazy_dark": bundleList(
+		include("web.assets_backend_lazy"),
+	),
+	// Lazy library bundles, served on demand via /web/bundle/<name>
+	// (calendar/graph/pivot views load these at runtime).
+	"web.fullcalendar_lib": bundleList(
+		file("web/static/lib/fullcalendar/core/index.global.js"),
+		file("web/static/lib/fullcalendar/core/locales-all.global.js"),
+		file("web/static/lib/fullcalendar/interaction/index.global.js"),
+		file("web/static/lib/fullcalendar/daygrid/index.global.js"),
+		file("web/static/lib/fullcalendar/luxon3/index.global.js"),
+		file("web/static/lib/fullcalendar/timegrid/index.global.js"),
+		file("web/static/lib/fullcalendar/list/index.global.js"),
+	),
+	"web.chartjs_lib": bundleList(
+		file("web/static/lib/Chart/Chart.js"),
+		file("web/static/lib/chartjs-adapter-luxon/chartjs-adapter-luxon.js"),
+	),
 }

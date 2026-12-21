@@ -1,10 +1,45 @@
 package webroutes
 
 import (
+	"encoding/json"
 	"log/slog"
 	"net/http"
 	"strings"
 )
+
+// handleBundle serves lazy-bundle descriptors at /web/bundle/<name>,
+// mirroring Python's DataSet.bundle route: a JSON list of
+// {"type": "script"|"link", "src": <url>} entries the client then loads.
+// Unlike Python (one URL per source file) each entry points at our
+// generated concatenated bundle under /web/assets/.
+func (s *Server) handleBundle(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-cache")
+	if s.Assets == nil {
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte("[]"))
+		return
+	}
+	name := r.PathValue("bundle")
+	hasJS, hasCSS, err := s.Assets.BundleKinds(name)
+	if err != nil {
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte("[]"))
+		return
+	}
+	entries := []map[string]any{}
+	if hasJS {
+		entries = append(entries, map[string]any{
+			"type": "script", "src": "/web/assets/" + name + ".js",
+		})
+	}
+	if hasCSS {
+		entries = append(entries, map[string]any{
+			"type": "link", "src": "/web/assets/" + name + ".css",
+		})
+	}
+	_ = json.NewEncoder(w).Encode(entries)
+}
 
 // handleAssetBundle serves generated bundles at /web/assets/<bundle>.js|css,
 // mirroring Odoo's asset URLs (t-call-assets output).

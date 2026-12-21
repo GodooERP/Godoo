@@ -15,19 +15,81 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"syscall"
 	"time"
 
-	"godoo/addons/base"
+	"godoo/internal/addons/base"
 	"godoo/addons/simple_task"
-	"godoo/addons/web"
+	"godoo/internal/addons/web"
 	"godoo/internal/assets"
 	"godoo/internal/config"
 	"godoo/internal/orm"
 	"godoo/internal/session"
 	"godoo/internal/store"
 	"godoo/internal/webroutes"
+
+	"github.com/redis/go-redis/v9"
 )
+
+// loggingWriter captures status/byte counts for request logging.
+type loggingWriter struct {
+	http.ResponseWriter
+	status      int
+	bytes       int
+	wroteHeader bool
+}
+
+func (w *loggingWriter) WriteHeader(code int) {
+	if !w.wroteHeader {
+		w.status = code
+		w.wroteHeader = true
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *loggingWriter) Write(b []byte) (int, error) {
+	if !w.wroteHeader {
+		w.WriteHeader(http.StatusOK)
+	}
+	n, err := w.ResponseWriter.Write(b)
+	w.bytes += n
+	return n, err
+}
+
+// loggingHandler logs every request (method, path, status, bytes,
+// duration; DEBUG normally, WARN/ERROR for failures) and recovers
+// handler panics into a logged 500 JSON-RPC error instead of a dropped
+// connection (which the OWL client surfaces as "Connection lost").
+func loggingHandler(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		start := time.Now()
+		lw := &loggingWriter{ResponseWriter: w, status: http.StatusOK}
+		defer func() {
+			if rec := recover(); rec != nil {
+				slog.Error("panic recovered", "method", r.Method, "path", r.URL.Path,
+					"panic", fmt.Sprint(rec), "stack", string(debug.Stack()))
+				if !lw.wroteHeader {
+					lw.WriteHeader(http.StatusInternalServerError)
+					_ = json.NewEncoder(lw).Encode(map[string]any{
+						"jsonrpc": "2.0", "id": nil,
+						"error": map[string]any{"code": 0, "message": "Odoo Server Error",
+							"data": map[string]any{"name": "builtins.PanicError", "message": fmt.Sprint(rec)}},
+					})
+				}
+			}
+			level := slog.LevelDebug
+			if lw.status >= 500 {
+				level = slog.LevelError
+			} else if lw.status >= 400 {
+				level = slog.LevelWarn
+			}
+			slog.Log(r.Context(), level, "request", "method", r.Method, "path", r.URL.Path,
+				"status", lw.status, "bytes", lw.bytes, "duration", time.Since(start).String())
+		}()
+		next.ServeHTTP(lw, r)
+	})
+}
 
 func logLevel(s string) slog.Level {
 	switch s {
@@ -68,15 +130,21 @@ func run() error {
 	}
 	defer pool.Close()
 
-	reg, err := orm.Load(map[string]*orm.Module{
-		"base":        base.Module(),
-		"simple_task": simpletask.Module(),
-	}, []string{"base", "simple_task"})
+	discovered, manifests, err := orm.DiscoverModulesFromRoots(
+		[]string{"./addons", "./internal/addons"})
+	if err != nil {
+		return fmt.Errorf("discover modules: %w", err)
+	}
+	for _, manifest := range manifests {
+		slog.Info("discovered addon", "name", manifest.Name,
+			"depends", manifest.Depends, "modules", manifest.Modules)
+	}
+	reg, err := orm.LoadRegistry(discovered, []string{"base", "simple_task"})
 	if err != nil {
 		return fmt.Errorf("load registry: %w", err)
 	}
 	pgStore := store.NewPGStore(pool)
-	newEnv := func() *orm.Env { return orm.NewEnvWithStore(reg, pgStore) }
+	newEnv := func() *orm.Env { return orm.NewEnvironmentWithStore(reg, pgStore) }
 	if err := webroutes.SeedAdmin(newEnv()); err != nil {
 		return err
 	}
@@ -97,7 +165,23 @@ func run() error {
 		})
 	})
 
-	webSrv, err := webroutes.New(cfg, reg, session.New(session.DefaultTTL), newEnv)
+	// Sessions live in Redis (survive server restarts); fail fast if
+	// Redis is unreachable rather than silently losing sessions.
+	rdb := redis.NewClient(&redis.Options{
+		Addr:     fmt.Sprintf("%s:%d", cfg.RedisHost, cfg.RedisPort),
+		Password: cfg.RedisPassword,
+		DB:       0,
+	})
+	defer rdb.Close()
+	pingCtx, pingCancel := context.WithTimeout(ctx, 5*time.Second)
+	pingErr := rdb.Ping(pingCtx).Err()
+	pingCancel()
+	if pingErr != nil {
+		return fmt.Errorf("redis session store unreachable at %s:%d: %w", cfg.RedisHost, cfg.RedisPort, pingErr)
+	}
+	sessions := session.NewRedisStore(rdb, session.DefaultTTL)
+
+	webSrv, err := webroutes.New(cfg, reg, sessions, newEnv)
 	if err != nil {
 		return err
 	}
@@ -141,13 +225,13 @@ func run() error {
 		if err != nil {
 			return nil, nil, nil, err
 		}
-		return orm.NewEnvWithStore(reg, txStore), commit, rollback, nil
+		return orm.NewEnvironmentWithStore(reg, txStore), commit, rollback, nil
 	}
 	webSrv.Register(mux)
 
 	srv := &http.Server{
 		Addr:    fmt.Sprintf(":%d", cfg.HTTPPort),
-		Handler: mux,
+		Handler: loggingHandler(mux),
 	}
 	errCh := make(chan error, 1)
 	go func() {

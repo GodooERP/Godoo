@@ -47,11 +47,11 @@ func engineCatalog() map[string]*Module {
 
 func mustEnv(t *testing.T) *Env {
 	t.Helper()
-	reg, err := Load(engineCatalog(), []string{"sale"})
+	reg, err := LoadRegistry(engineCatalog(), []string{"sale"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	return NewEnv(reg)
+	return NewEnvironment(reg)
 }
 
 func mustCreate(t *testing.T, env *Env, model string, vals Attrs) int {
@@ -72,7 +72,7 @@ func mustFlush(t *testing.T, env *Env) {
 
 func TestComputeCreateAndCascade(t *testing.T) {
 	env := mustEnv(t)
-	env.Seed("res.partner", 1, Attrs{"name": "Ada"})
+	env.SeedRecord("res.partner", 1, Attrs{"name": "Ada"})
 	o1 := mustCreate(t, env, "sale.order", Attrs{"partner_id": 1})
 	o2 := mustCreate(t, env, "sale.order", Attrs{"partner_id": 1})
 	mustFlush(t, env)
@@ -225,11 +225,11 @@ func thingModule() *Module {
 }
 
 func TestDefaultsSequencesAndConstraints(t *testing.T) {
-	reg, err := Load(map[string]*Module{"thingy": thingModule()}, []string{"thingy"})
+	reg, err := LoadRegistry(map[string]*Module{"thingy": thingModule()}, []string{"thingy"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	env := NewEnv(reg)
+	env := NewEnvironment(reg)
 	a := mustCreate(t, env, "thing", Attrs{"qty": 1.0})
 	b := mustCreate(t, env, "thing", Attrs{"qty": 2.0})
 	mustFlush(t, env)

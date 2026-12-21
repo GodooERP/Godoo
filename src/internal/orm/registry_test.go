@@ -9,7 +9,7 @@ import (
 
 func suffix(s string) Method {
 	return func(c *Call, a ...any) (any, error) {
-		base, err := c.Super(a...)
+		base, err := c.InvokeSuper(a...)
 		if err != nil {
 			return nil, err
 		}
@@ -102,7 +102,7 @@ func catalog() map[string]*Module {
 
 func mustLoad(t *testing.T, install ...string) *Registry {
 	t.Helper()
-	reg, err := Load(catalog(), install)
+	reg, err := LoadRegistry(catalog(), install)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -117,12 +117,12 @@ func TestToposortAndLoadedOrder(t *testing.T) {
 }
 
 func TestUnknownModuleAndCycle(t *testing.T) {
-	if _, err := Load(catalog(), []string{"nope"}); err == nil {
+	if _, err := LoadRegistry(catalog(), []string{"nope"}); err == nil {
 		t.Fatal("expected unknown module error")
 	}
 	a := &Module{Name: "a", Depends: []string{"b"}}
 	b := &Module{Name: "b", Depends: []string{"a"}}
-	if _, err := Load(map[string]*Module{"a": a, "b": b}, []string{"a"}); err == nil ||
+	if _, err := LoadRegistry(map[string]*Module{"a": a, "b": b}, []string{"a"}); err == nil ||
 		!strings.Contains(err.Error(), "cycle") {
 		t.Fatalf("expected cycle error, got %v", err)
 	}
@@ -147,8 +147,8 @@ func TestExtensionSelectionAddAndPartialRedefinition(t *testing.T) {
 	if _, ok := p.Fields["order_ids"]; !ok {
 		t.Fatal("sale must add order_ids to res.partner")
 	}
-	if !reflect.DeepEqual(p.MethodModules("display"), []string{"base", "sale", "sale_vip"}) {
-		t.Fatalf("display chain = %v", p.MethodModules("display"))
+	if !reflect.DeepEqual(p.MethodChain("display"), []string{"base", "sale", "sale_vip"}) {
+		t.Fatalf("display chain = %v", p.MethodChain("display"))
 	}
 }
 
@@ -158,9 +158,9 @@ func TestMixinCopiesFieldsAndMethods(t *testing.T) {
 	if _, ok := o.Fields["message_count"]; !ok {
 		t.Fatal("mixin field message_count not copied to sale.order")
 	}
-	env := NewEnv(reg)
-	env.Seed("sale.order", 7, Attrs{})
-	out, err := env.Call("sale.order", []int{7}, "log", "confirmed")
+	env := NewEnvironment(reg)
+	env.SeedRecord("sale.order", 7, Attrs{})
+	out, err := env.Invoke("sale.order", []int{7}, "log", "confirmed")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -171,9 +171,9 @@ func TestMixinCopiesFieldsAndMethods(t *testing.T) {
 
 func TestSuperChainDispatch(t *testing.T) {
 	reg := mustLoad(t, "sale_vip")
-	env := NewEnv(reg)
-	env.Seed("res.partner", 1, Attrs{"name": "Ada"})
-	out, err := env.Call("res.partner", []int{1}, "display")
+	env := NewEnvironment(reg)
+	env.SeedRecord("res.partner", 1, Attrs{"name": "Ada"})
+	out, err := env.Invoke("res.partner", []int{1}, "display")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -182,9 +182,9 @@ func TestSuperChainDispatch(t *testing.T) {
 	}
 	// Without sale_vip installed the outer layer is absent.
 	reg2 := mustLoad(t, "sale")
-	env2 := NewEnv(reg2)
-	env2.Seed("res.partner", 1, Attrs{"name": "Ada"})
-	out, _ = env2.Call("res.partner", []int{1}, "display")
+	env2 := NewEnvironment(reg2)
+	env2.SeedRecord("res.partner", 1, Attrs{"name": "Ada"})
+	out, _ = env2.Invoke("res.partner", []int{1}, "display")
 	if out != "Partner: Ada [customer]" {
 		t.Fatalf("display (base+sale) = %v", out)
 	}
@@ -193,7 +193,7 @@ func TestSuperChainDispatch(t *testing.T) {
 func TestDependsValidationAndBrokenModule(t *testing.T) {
 	// Valid depends paths load (sale in setUp via mustLoad above).
 	mustLoad(t, "sale")
-	if _, err := Load(catalog(), []string{"sale_broken"}); err == nil ||
+	if _, err := LoadRegistry(catalog(), []string{"sale_broken"}); err == nil ||
 		!strings.Contains(err.Error(), "line_ids.cost") {
 		t.Fatalf("expected depends validation error for line_ids.cost, got %v", err)
 	}
@@ -207,7 +207,7 @@ func TestCircularComputeDependency(t *testing.T) {
 			{Name: "b", Type: "float", Attrs: Attrs{"compute": "_cb", "depends": []string{"a"}}},
 		},
 	}}}
-	if _, err := Load(map[string]*Module{"cyc": mod}, []string{"cyc"}); err == nil ||
+	if _, err := LoadRegistry(map[string]*Module{"cyc": mod}, []string{"cyc"}); err == nil ||
 		!strings.Contains(err.Error(), "circular") {
 		t.Fatalf("expected circular compute error, got %v", err)
 	}
@@ -217,11 +217,11 @@ func TestExtensionOfUnknownModelAndEmptyDef(t *testing.T) {
 	ext := &Module{Name: "ext", Models: []ModelDef{{
 		Inherit: []string{"no.such.model"},
 	}}}
-	if _, err := Load(map[string]*Module{"ext": ext}, []string{"ext"}); err == nil {
+	if _, err := LoadRegistry(map[string]*Module{"ext": ext}, []string{"ext"}); err == nil {
 		t.Fatal("expected extends-unknown-model error")
 	}
 	empty := &Module{Name: "empty", Models: []ModelDef{{}}}
-	if _, err := Load(map[string]*Module{"empty": empty}, []string{"empty"}); err == nil {
+	if _, err := LoadRegistry(map[string]*Module{"empty": empty}, []string{"empty"}); err == nil {
 		t.Fatal("expected neither _name nor _inherit error")
 	}
 }

@@ -99,7 +99,7 @@ func (s *Server) handleLoginPost(w http.ResponseWriter, r *http.Request) {
 	password := r.Form.Get("password")
 	redirect := r.Form.Get("redirect")
 
-	env := s.NewEnv()
+	env := s.NewEnvironment()
 	uid, user, authed := AuthenticateUser(env, login, password)
 	if !authed {
 		s.Sessions.SetAuthLogin(sess.ID, login)
@@ -122,7 +122,7 @@ func (s *Server) handleWebClient(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.Sessions.Touch(sess.ID)
-	infoJSON, _ := json.Marshal(s.sessionInfo(s.NewEnv(), user, uid))
+	infoJSON, _ := json.Marshal(s.sessionInfo(s.NewEnvironment(), user, uid))
 	// Escape < > & for safe embedding in a script block.
 	infoStr := strings.NewReplacer("<", "\\u003c", ">", "\\u003e", "&", "\\u0026").Replace(string(infoJSON))
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -173,7 +173,7 @@ func (s *Server) handleAuthenticate(w http.ResponseWriter, r *http.Request) {
 		writeRPCError(w, req.ID, "odoo.exceptions.AccessError", "Database not found.")
 		return
 	}
-	env := s.NewEnv()
+	env := s.NewEnvironment()
 	uid, user, authed := AuthenticateUser(env, params.Login, params.Password)
 	if !authed {
 		writeRPCError(w, req.ID, "odoo.exceptions.AccessDenied", "Access Denied")
@@ -195,7 +195,7 @@ func (s *Server) handleGetSessionInfo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.Sessions.Touch(sess.ID)
-	writeRPCResult(w, req.ID, s.sessionInfo(s.NewEnv(), user, uid))
+	writeRPCResult(w, req.ID, s.sessionInfo(s.NewEnvironment(), user, uid))
 }
 
 func (s *Server) handleDestroy(w http.ResponseWriter, r *http.Request) {
@@ -259,7 +259,7 @@ func (s *Server) sessionInfo(env *orm.Env, user orm.Attrs, uid int) map[string]a
 		"user_settings":        map[string]any{},
 		"server_version":       "19.0",
 		"server_version_info":  []any{19, 0, 0, "final", 0, ""},
-		"support_url":          "https://www.odoo.com/buy",
+		"support_url":          "https://github.com/lucyjones2059/Godoo",
 		"name":                 name,
 		"username":             login,
 		"quick_login":          true,
