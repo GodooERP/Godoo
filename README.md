@@ -116,7 +116,7 @@ Open http://localhost:8070 — login `admin` / `admin`.
 Stop a background instance:
 
 ```bash
-kill $(ss -tlnp 2>/dev/null | grep ':8070' | sed -n 's/.*pid=\([0-9]*\).*/\1/p')
+fuser -k 8070/tcp
 ```
 
 ### Configuration
