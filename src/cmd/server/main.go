@@ -19,8 +19,10 @@ import (
 	"syscall"
 	"time"
 
-	"godoo/internal/addons/base"
+	"godoo/addons/product"
 	"godoo/addons/simple_task"
+	"godoo/addons/uom"
+	"godoo/internal/addons/base"
 	"godoo/internal/addons/web"
 	"godoo/internal/assets"
 	"godoo/internal/config"
@@ -139,7 +141,7 @@ func run() error {
 		slog.Info("discovered addon", "name", manifest.Name,
 			"depends", manifest.Depends, "modules", manifest.Modules)
 	}
-	reg, err := orm.LoadRegistry(discovered, []string{"base", "simple_task"})
+	reg, err := orm.LoadRegistry(discovered, []string{"base", "simple_task", "uom", "product"})
 	if err != nil {
 		return fmt.Errorf("load registry: %w", err)
 	}
@@ -152,6 +154,12 @@ func run() error {
 		return err
 	}
 	if err := simpletask.Seed(newEnv()); err != nil {
+		return err
+	}
+	if err := uom.Seed(newEnv()); err != nil {
+		return err
+	}
+	if err := product.Seed(newEnv()); err != nil {
 		return err
 	}
 
