@@ -1,0 +1,93 @@
+# Godoo + PostgreSQL 16 + Redis (session store).
+#
+#   cd docker
+#   docker compose up -d --build
+#   curl http://127.0.0.1:8070/health
+#
+# Then open http://127.0.0.1:8070 (login admin / admin).
+# Override defaults with a sibling .env file (see .env.example) or shell env.
+
+name: godoo
+
+services:
+  godoo:
+    build:
+      # Context is the repository root so src/ is visible to the Dockerfile.
+      context: ..
+      dockerfile: docker/Dockerfile
+    image: godoo:latest
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    # Godoo has no env-var config layer; values are passed as CLI flags.
+    # ${VAR:-default} here is expanded by Compose, not by the server.
+    command:
+      - -d
+      - ${GODOO_DB_NAME:-godoo_backend}
+      - -p
+      - "8070"
+      - -db_host
+      - postgres
+      - -db_port
+      - "5432"
+      - -r
+      - ${GODOO_DB_USER:-godoo}
+      - -w
+      - ${GODOO_DB_PASSWORD:-123}
+      - -redis_host
+      - redis
+      - -redis_port
+      - "6379"
+      - -log_level
+      - ${GODOO_LOG_LEVEL:-info}
+    ports:
+      - "${GODOO_HTTP_PORT:-8070}:8070"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8070/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 30s
+
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    # The server creates the database itself at boot if missing; creating
+    # it here as well makes startup ordering irrelevant. The godoo user is
+    # a superuser, so EnsureDatabase can connect to the `postgres`
+    # maintenance database and CREATE DATABASE when needed.
+    environment:
+      POSTGRES_USER: ${GODOO_DB_USER:-godoo}
+      POSTGRES_PASSWORD: ${GODOO_DB_PASSWORD:-123}
+      POSTGRES_DB: ${GODOO_DB_NAME:-godoo_backend}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      # Probe the maintenance database: it exists before the godoo database
+      # may have been created.
+      test: ["CMD-SHELL", "pg_isready -U ${GODOO_DB_USER:-godoo} -d postgres"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    # Not published to the host; reach it with `docker compose exec postgres psql`.
+    # For local tooling add: ports: ["127.0.0.1:5432:5432"]
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    # AOF persistence so sessions survive Redis restarts.
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  postgres-data:
+  redis-data:
