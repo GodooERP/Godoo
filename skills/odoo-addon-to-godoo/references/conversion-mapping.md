@@ -55,7 +55,7 @@ Field builders in the DSL (`Str`, `Whole`, `Number`, `Bool`, `Day`, `Time`,
 | `Image` | `Image` / `image` (or `FieldDef` in base) | present for web specs; not a full image pipeline |
 | `Html` | none | no `html` type in the DSL — map to `text` or flag gap |
 | `Properties`, `Json`, `Reference`, `Serialized` | none | flag gap; do not silently drop |
-| `_inherits` (delegation) | none | redesign as explicit m2o + computed fields or ask |
+| `_inherits` (delegation) | `ModelDef.Delegates` / `Define(...).Delegates(map[string]string{parent: "m2o_field"})` | host stores only the required m2o (`ondelete` cascade/restrict); parent fields become delegated proxies; local declarations win; chains, searches, domains, computes and cascades follow the link (see `internal/orm/delegation.go`) |
 
 Field attributes that are not modelled (e.g. `groups=`, `company_dependent`,
 `inverse=`, `search=`, `copy=`, `context=`, `domain=` on m2o) are ignored by

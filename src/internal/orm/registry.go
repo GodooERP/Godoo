@@ -37,8 +37,12 @@ type Method func(c *Call, args ...any) (any, error)
 type ModelDef struct {
 	Name    string   // _name ("" = pure extension of Inherit[0])
 	Inherit []string // _inherit
-	Fields  []FieldDef
-	Methods map[string]Method
+	// Delegates is Odoo's _inherits: delegate model -> many2one field on
+	// this model. Its fields become proxy fields on this model stored on
+	// the delegate record (see delegation.go).
+	Delegates map[string]string
+	Fields    []FieldDef
+	Methods   map[string]Method
 
 	Constrains []Constraint // @api.constrains
 }
@@ -60,6 +64,12 @@ type Field struct {
 	Type    string
 	Attrs   Attrs
 	Touched []string // modules that defined or modified this field
+
+	// DelegatedFrom/DelegatedField mark a proxy field inherited via
+	// _inherits: the value lives on the delegate record reached through
+	// DelegatedField (a many2one on this model) on model DelegatedFrom.
+	DelegatedFrom  string
+	DelegatedField string
 }
 
 type layer struct {
@@ -77,6 +87,7 @@ type Model struct {
 	Mods    []string
 
 	constraints []Constraint
+	delegates   []Delegation
 }
 
 // FieldOrder returns field names in definition order.
@@ -138,6 +149,10 @@ func LoadRegistry(all map[string]*Module, install []string) (*Registry, error) {
 				return nil, fmt.Errorf("module %s: %w", mod.Name, err)
 			}
 		}
+	}
+	r.expandAllDelegatedFields()
+	if err := r.validateDelegationCycles(); err != nil {
+		return nil, err
 	}
 	if err := r.buildDependencyTriggers(); err != nil {
 		return nil, err
@@ -217,6 +232,11 @@ func (r *Registry) applyModelDefinition(mod *Module, d ModelDef) error {
 		target.inheritMixin(parent)
 	}
 	target.applyModelLayer(mod.Name, d)
+	if len(d.Delegates) > 0 {
+		if err := r.installDelegates(target, d.Delegates); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -304,17 +324,26 @@ func (m *Model) mergeFieldDefinition(module string, fd FieldDef) {
 
 // buildDependencyTriggers is the @api.depends tree. Every dotted path is
 // validated against the final composed models, so typos fail at load, not
-// at runtime.
+// at runtime. Delegated proxy segments are expanded to their physical
+// delegate path (see expandDependencyPath), so a computed field on a host
+// model reacts to writes on the delegate record.
 func (r *Registry) buildDependencyTriggers() error {
 	r.triggers = map[string][]Trigger{}
 	r.deps = map[fieldKey][]fieldKey{}
 	for _, mn := range r.sortedModelNames() {
 		m := r.Models[mn]
 		for _, fn := range m.order {
-			deps, _ := m.Fields[fn].Attrs["depends"].([]string)
+			f := m.Fields[fn]
+			if f.DelegatedFrom != "" {
+				continue // proxy fields never compute on the host
+			}
+			deps, _ := f.Attrs["depends"].([]string)
 			for _, path := range deps {
+				segs, err := r.expandDependencyPath(m, fn, path)
+				if err != nil {
+					return err
+				}
 				cur := m
-				segs := strings.Split(path, ".")
 				for i, seg := range segs {
 					sf, ok := cur.Fields[seg]
 					if !ok {
@@ -400,8 +429,20 @@ func (e *Env) SeedRecord(model string, id int, v Attrs) {
 	_ = e.Store.Put(model, id, v)
 }
 
-// Read returns one field value of one record (nil when absent).
+// Read returns one field value of one record (nil when absent). Delegated
+// proxy fields resolve through the delegate m2o link to the delegate record.
 func (e *Env) Read(model string, id int, field string) any {
+	m := e.Reg.Models[model]
+	if m == nil {
+		return nil
+	}
+	if fd := m.Fields[field]; fd != nil && fd.DelegatedFrom != "" {
+		acc, ok := e.resolveAccess(model, id, field)
+		if !ok {
+			return nil
+		}
+		return e.Read(acc.Model, acc.ID, acc.Field)
+	}
 	rec, ok := e.Store.Get(model, id)
 	if !ok {
 		return nil
@@ -477,7 +518,11 @@ func (r *Registry) Dump(model string) string {
 	fmt.Fprintf(&b, "model %s  (layers: %s)\n", m.Name, strings.Join(m.Mods, " -> "))
 	for _, fn := range m.order {
 		f := m.Fields[fn]
-		fmt.Fprintf(&b, "  field  %-16s %-9s %v  touched by %v\n", f.Name, f.Type, f.Attrs, f.Touched)
+		fmt.Fprintf(&b, "  field  %-16s %-9s %v  touched by %v", f.Name, f.Type, f.Attrs, f.Touched)
+		if f.DelegatedFrom != "" {
+			fmt.Fprintf(&b, "  [delegate %s via %s]", f.DelegatedFrom, f.DelegatedField)
+		}
+		b.WriteString("\n")
 	}
 	names := make([]string, 0, len(m.methods))
 	for n := range m.methods {

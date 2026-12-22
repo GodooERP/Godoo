@@ -91,8 +91,12 @@ func (n *domainNode) eval(e *Env, model string, id int) bool {
 	case "!":
 		return !n.left.eval(e, model, id)
 	default:
+		leafModel, leafID := model, id
+		if acc, ok := e.resolveAccess(model, id, n.field); ok {
+			leafModel, leafID = acc.Model, acc.ID
+		}
 		for _, v := range e.resolveValues(model, id, n.field) {
-			if leafMatch(e, model, id, n.field, v, n.operator, n.handler) {
+			if leafMatch(e, leafModel, leafID, n.field, v, n.operator, n.handler) {
 				return true
 			}
 		}
@@ -101,7 +105,8 @@ func (n *domainNode) eval(e *Env, model string, id int) bool {
 }
 
 // resolveValues walks a dotted path; relational hops branch (any-match).
-// The final segment returns raw stored values (many2one = id).
+// The final segment returns raw stored values (many2one = id). Delegated
+// proxy fields follow the delegate m2o link transparently.
 func (e *Env) resolveValues(model string, id int, path string) []any {
 	type pos struct {
 		model string
@@ -122,35 +127,38 @@ func (e *Env) resolveValues(model string, id int, path string) []any {
 			}
 			m := e.Reg.Models[cur.model]
 			if m == nil {
-				continue
-			}
-			fd := m.Fields[seg]
-			rec, exists := e.Store.Get(cur.model, cur.id)
-			if fd == nil || !exists {
 				if last {
 					values = append(values, nil)
 				}
 				continue
 			}
+			acc, ok := e.resolveAccess(cur.model, cur.id, seg)
+			if !ok {
+				if last {
+					values = append(values, nil)
+				}
+				continue
+			}
+			fd := acc.Def
 			comodel, _ := fd.Attrs["comodel"].(string)
 			switch {
 			case last:
-				values = append(values, rec[seg])
+				values = append(values, e.Read(acc.Model, acc.ID, seg))
 			case fd.Type == "many2one":
-				if n, ok := ToInt(rec[seg]); ok {
+				if n, ok := ToInt(e.Read(acc.Model, acc.ID, seg)); ok {
 					next = append(next, pos{comodel, n})
 				}
 			case fd.Type == "one2many":
 				inverse, _ := fd.Attrs["inverse"].(string)
-				for _, cid := range e.Search(comodel, inverse, cur.id) {
+				for _, cid := range e.Search(comodel, inverse, acc.ID) {
 					next = append(next, pos{comodel, cid})
 				}
 			case fd.Type == "many2many":
-				for _, cid := range NormalizeIDs(rec[seg]) {
+				for _, cid := range NormalizeIDs(e.Read(acc.Model, acc.ID, seg)) {
 					next = append(next, pos{comodel, cid})
 				}
 			default:
-				values = append(values, rec[seg])
+				values = append(values, e.Read(acc.Model, acc.ID, seg))
 			}
 		}
 		if last {
@@ -292,19 +300,18 @@ func leafMatch(e *Env, model string, id int, field string, val any, op string, w
 		target, _ := ToInt(want)
 		// Walk down from the want record: is our id an ancestor?
 		curModel, curID := model, target
-		for curID != 0 {
+		for depth := 0; curID != 0 && depth < 4096; depth++ {
 			if curID == id {
 				return true
 			}
-			rec, ok := e.Store.Get(curModel, curID)
-			if !ok {
+			if _, ok := e.Store.Get(curModel, curID); !ok {
 				return false
 			}
 			parentFd := e.Reg.Models[curModel].Fields["parent_id"]
 			if parentFd == nil {
 				return false
 			}
-			nextID, ok2 := ToInt(rec["parent_id"])
+			nextID, ok2 := ToInt(e.Read(curModel, curID, "parent_id"))
 			if !ok2 {
 				return false
 			}
