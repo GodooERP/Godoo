@@ -60,6 +60,9 @@ func (e *Env) FieldValue(model string, id int, field string) (any, error) {
 	if m == nil {
 		return nil, fmt.Errorf("unknown model %q", model)
 	}
+	if _, ok := e.Store.Get(model, id); !ok {
+		return nil, fmt.Errorf("%s#%d does not exist", model, id)
+	}
 	if field == "id" {
 		return id, nil
 	}
