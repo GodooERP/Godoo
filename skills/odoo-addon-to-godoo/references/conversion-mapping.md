@@ -39,26 +39,26 @@ The Go package name is not the directory name; the module name in
 
 ## Fields
 
-Field builders in the DSL (`Str`, `Whole`, `Number`, `Bool`, `Day`, `Time`,
-`Pick`, `Ref`, `Many`, `Many2Many`, `Monetary`, `Binary`, `Image`,
-`LongTextBuilder`) map to Python `fields.*`. Common mappings:
+Field builders in the DSL (`src/internal/orm/field_builder.go`) map to Python
+`fields.*`. Verify exact names/signatures in the source before use; this table
+records the semantic mapping:
 
 | Odoo | Godoo builder / type | Notes |
 |---|---|---|
 | `Char` | `Str` / `char` | `required`, `default`, `translate` via attrs |
-| `Text` | `LongTextBuilder` / `text` | |
+| `Text` | `LongTextBuilder` / `text` | raw `FieldDef` style: `orm.LongText` |
 | `Integer` | `Whole` / `integer` | |
 | `Float` | `Number` / `float` | |
 | `Monetary` | `Monetary` / `monetary` | pair with `currency_field` attr |
 | `Boolean` | `Bool` / `boolean` | |
 | `Date` | `Day` / `date` | |
 | `Datetime` | `Time` / `datetime` | |
-| `Selection` | `Pick(name, opts...)` / `selection` | `selection_add` handled by registry merge |
+| `Selection` | `Pick` / `selection` | `selection_add` handled by registry merge |
 | `Many2one` | `Ref` / `many2one` | `comodel` attr |
-| `One2many` | `Many(name, comodel, inverse)` / `one2many` | inverse field must exist |
+| `One2many` | `Many` / `one2many` | inverse field must exist |
 | `Many2many` | `Many2Many` / `many2many` | no relation/column overrides in DSL |
 | `Binary` | `Binary` / `binary` | storage is deferred; keep stubs when views reference them |
-| `Image` | `Image` / `image` (or `FieldDef` in base) | present for web specs; not a full image pipeline |
+| `Image` | `Image` / `image` | present for web specs; not a full image pipeline |
 | `Html` | none | no `html` type in the DSL — map to `text` or flag gap |
 | `Properties`, `Json`, `Reference`, `Serialized` | none | flag gap; do not silently drop |
 | `_inherits` (delegation) | `ModelDef.Delegates` / `Define(...).Delegates(map[string]string{parent: "m2o_field"})` | host stores only the required m2o (`ondelete` cascade/restrict); parent fields become delegated proxies; local declarations win; chains, searches, domains, computes and cascades follow the link (see `internal/orm/delegation.go`) |
@@ -113,21 +113,29 @@ are added by the registry — do not redeclare them.
 ## Views, actions, menus, data
 
 The web client is untouched Odoo OWL, so view arch XML largely ports as-is.
-The seeder is the constraint. What `simple_task`'s seeder handles:
+The seeder is the constraint. On branches that have `src/internal/seed`, the
+generic loader `seed.XML(env, content)` (extracted from
+`src/addons/simple_task/views.go`) handles the XML subset; read that file for
+the exact supported tags and eval commands before relying on a detail. It
+currently covers:
 
 - `<record model="ir.ui.view">` with `name`, `model`, `arch` (stored as
-  `arch_base`), plus view `inherit_id`/`priority`/`active` fields when present;
-- `<record model="ir.actions.act_window">` with scalar fields;
-- `<record>` for business models: scalar/string/selection/date fields,
-  `ref="xmlid"`, restricted `eval=` literals (lists/tuples, dicts with string
-  keys, numbers, strings, `ref('xmlid')` only — no Python expressions);
-- many2many `eval` commands `4` and `6`; one2many `eval` command `0` (create);
-- `<menuitem>` with `id`, `name`, `parent`, `action`, `sequence`
-  (only `ir.actions.act_window,<id>` action refs);
-- views with `<templates>` kanban blocks inside `arch` are carried through as
-  serialized XML;
+  `arch_base`), plus `inherit_id`/`priority`/`active` when present — including
+  `<templates>` kanban blocks carried through as serialized XML;
+- `<record>` for actions and business models: scalar/string/selection/date
+  fields, `ref="xmlid"`, restricted `eval=` literals (lists/tuples, dicts with
+  string keys, numbers, strings, `ref('xmlid')` only — no Python expressions),
+  with many2many commands `4`/`6` and one2many command `0` (create);
+- `<menuitem>` with `id`, `name`, `parent`, `action` (window action refs),
+  `sequence`;
 - natural-key idempotency: models by `name`/`login`, `act_window` by
   `name`+`res_model`, `ir.ui.view` by `name`+`model`, menus by `name`+`parent`.
+
+Checklists for choosing a reference module: `src/addons/uom` and
+`src/addons/product` use XML + `internal/seed` on `feature/product-uom`;
+`src/addons/crm` does the same on `feature/crm`; `simple_task/views.go` is the
+legacy loader (kept as standalone reference) and its own `Seed` does not go
+through `internal/seed`.
 
 Not handled by that seeder / engine: `ir.ui.view` xpath inheritance in
 separate `<data>` records (view inheritance itself is resolved by `get_views`),
@@ -148,7 +156,7 @@ the embedded web client is Odoo 19.
    `LoadRegistry` install list + call `Seed` after base seeds
 4. `go test ./...` passes, including a registry load with the new module
 
-## Known project-level gaps (as of the last source review)
+## Known project-level gaps (reviewed 2026-12-22)
 
 Read `README.md` / `TODO.md` for current state:
 
