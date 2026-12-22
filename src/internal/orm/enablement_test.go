@@ -352,3 +352,54 @@ func TestResolveEnablementRemovesModuleData(t *testing.T) {
 		t.Fatalf("blog state = %q, want uninstalled", got)
 	}
 }
+
+// TestResolveEnablementCleanupUnlinksDelegates: removing a module unlinks
+// its xmlid-owned records through the ORM, so records kept alive only as a
+// _inherits delegate of a removed host are removed too (raw store deletion
+// would leave the delegate behind).
+func TestResolveEnablementCleanupUnlinksDelegates(t *testing.T) {
+	shop := &Module{Name: "shop", Depends: []string{"base"}, Models: []ModelDef{
+		{Name: "shop.partner", Fields: []FieldDef{{Name: "name", Type: "char"}}},
+		{Name: "shop.item", Delegates: map[string]string{"shop.partner": "partner_id"}},
+	}}
+	all := map[string]*Module{"base": enablementBase(), "shop": shop}
+	store := NewMemoryStore()
+	full, err := LoadRegistry(all, []string{"base", "shop"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := NewEnvironmentWithStore(full, store)
+	if _, err := ResolveEnablement(env, all); err != nil {
+		t.Fatal(err)
+	}
+	setModuleState(t, env, "shop", ModuleInstalled)
+
+	itemID, err := env.Create("shop.item", Attrs{"name": "Widget"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, _ := store.Get("shop.item", itemID)
+	partnerID, _ := ToInt(rec["partner_id"])
+	if partnerID == 0 {
+		t.Fatalf("created shop.item has no delegate partner: %v", rec)
+	}
+	if err := env.SetXMLID("shop", "item_widget", "shop.item", itemID, false); err != nil {
+		t.Fatal(err)
+	}
+	setModuleState(t, env, "shop", ModuleToRemove)
+
+	bootReg, err := LoadRegistry(all, []string{"base"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	boot := NewEnvironmentWithStore(bootReg, store)
+	if _, err := ResolveEnablement(boot, all); err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := store.Get("shop.item", itemID); exists {
+		t.Fatal("owned shop.item survived module removal")
+	}
+	if _, exists := store.Get("shop.partner", partnerID); exists {
+		t.Fatalf("delegate shop.partner#%d leaked after host unlink", partnerID)
+	}
+}

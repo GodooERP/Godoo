@@ -1,6 +1,7 @@
 package webroutes
 
 import (
+	"encoding/json"
 	"fmt"
 
 	"godoo/internal/orm"
@@ -9,9 +10,26 @@ import (
 // ensureSeeded resolves a base metadata record by its external ID, falling
 // back to the legacy natural-key lookup (databases seeded before
 // ir.model.data existed) or creating it, then binds the xmlid to the row.
-func ensureSeeded(env *orm.Env, xmlid, model string, legacy func() int, createVals orm.Attrs) (int, error) {
-	if row, ok := env.LookupXMLID(xmlid); ok {
+// When sync is true, fields present in vals are written where they differ so
+// code-defined metadata converges on every boot; noupdate marks whether a
+// later reload should preserve user edits (false for code-owned metadata).
+func ensureSeeded(env *orm.Env, xmlid, model string, legacy func() int, vals orm.Attrs, noupdate, sync bool) (int, error) {
+	module, name, ok := orm.SplitXMLID(xmlid)
+	if !ok {
+		return 0, fmt.Errorf("invalid xmlid %q", xmlid)
+	}
+	if row, ok := env.LookupXMLID(xmlid); ok && row.Model == model {
 		if _, exists := env.Store.Get(row.Model, row.ResID); exists {
+			if sync {
+				if err := syncSeededValues(env, model, row.ResID, vals); err != nil {
+					return 0, err
+				}
+			}
+			if row.NoUpdate != noupdate {
+				if err := env.SetXMLID(module, name, model, row.ResID, noupdate); err != nil {
+					return 0, err
+				}
+			}
 			return row.ResID, nil
 		}
 	}
@@ -19,21 +37,59 @@ func ensureSeeded(env *orm.Env, xmlid, model string, legacy func() int, createVa
 	if legacy != nil {
 		id = legacy()
 	}
-	if id == 0 {
+	if id != 0 {
+		if sync {
+			if err := syncSeededValues(env, model, id, vals); err != nil {
+				return 0, err
+			}
+		}
+	} else {
 		var err error
-		id, err = env.Create(model, createVals)
+		id, err = env.Create(model, vals)
 		if err != nil {
 			return 0, err
 		}
 	}
-	module, name, ok := orm.SplitXMLID(xmlid)
-	if !ok {
-		return 0, fmt.Errorf("invalid xmlid %q", xmlid)
-	}
-	if err := env.SetXMLID(module, name, model, id, true); err != nil {
+	if err := env.SetXMLID(module, name, model, id, noupdate); err != nil {
 		return 0, err
 	}
 	return id, nil
+}
+
+// syncSeededValues writes only the fields of vals that differ from rec.
+func syncSeededValues(env *orm.Env, model string, id int, vals orm.Attrs) error {
+	rec, ok := env.Store.Get(model, id)
+	if !ok {
+		return fmt.Errorf("seed %s#%d: record disappeared", model, id)
+	}
+	diff := orm.Attrs{}
+	for k, v := range vals {
+		if !seededAttrEqual(rec[k], v) {
+			diff[k] = v
+		}
+	}
+	if len(diff) == 0 {
+		return nil
+	}
+	return env.Write(model, []int{id}, diff)
+}
+
+// seededAttrEqual compares a stored attribute with a seed value; int/float
+// representations are normalized because PostgreSQL JSONB returns numbers
+// as float64 while code supplies ints.
+func seededAttrEqual(a, b any) bool {
+	if isNumericAttr(a) && isNumericAttr(b) {
+		return orm.ToFloat(a) == orm.ToFloat(b)
+	}
+	return fmt.Sprint(a) == fmt.Sprint(b)
+}
+
+func isNumericAttr(v any) bool {
+	switch v.(type) {
+	case int, int32, int64, float32, float64, json.Number:
+		return true
+	}
+	return false
 }
 
 // SeedMetadata installs framework base metadata records (Users/Apps actions
@@ -50,7 +106,7 @@ func SeedMetadata(env *orm.Env) error {
 			}
 			return 0
 		},
-		orm.Attrs{"name": "Users", "res_model": "res.users", "view_mode": "list,form"})
+		orm.Attrs{"name": "Users", "res_model": "res.users", "view_mode": "list,form"}, false, true)
 	if err != nil {
 		return fmt.Errorf("seed users action: %w", err)
 	}
@@ -64,7 +120,7 @@ func SeedMetadata(env *orm.Env) error {
 			}
 			return 0
 		},
-		orm.Attrs{"name": "Apps", "res_model": "ir.module.module", "view_mode": "list,form"})
+		orm.Attrs{"name": "Apps", "res_model": "ir.module.module", "view_mode": "list,form"}, false, true)
 	if err != nil {
 		return fmt.Errorf("seed apps action: %w", err)
 	}
@@ -79,7 +135,7 @@ func SeedMetadata(env *orm.Env) error {
 			}
 			return 0
 		},
-		orm.Attrs{"name": "Settings", "sequence": 10})
+		orm.Attrs{"name": "Settings", "sequence": 10}, false, true)
 	if err != nil {
 		return fmt.Errorf("seed settings menu: %w", err)
 	}
@@ -97,7 +153,7 @@ func SeedMetadata(env *orm.Env) error {
 			orm.Attrs{
 				"name": name, "parent_id": settingsID, "sequence": sequence,
 				"action": action,
-			})
+			}, false, true)
 		if err != nil {
 			return fmt.Errorf("seed %s menu: %w", name, err)
 		}
@@ -159,7 +215,7 @@ func SeedMetadata(env *orm.Env) error {
 		{"base.view_module_form", "ir.module.module.form", "ir.module.module", `<form string="App" create="0" delete="0"><header><button name="button_install" type="object" string="Enable" class="btn-primary" invisible="state not in ('uninstalled', 'to remove')"/><button name="button_uninstall" type="object" string="Disable" class="btn-secondary" invisible="state not in ('installed', 'to install')"/></header><sheet><group><field name="name" readonly="1"/><field name="state" readonly="1"/><field name="latest_version" readonly="1"/></group></sheet></form>`, 16},
 	}
 	for _, v := range views {
-		id, err := ensureSeeded(env, v.xmlid, "ir.ui.view",
+		_, err := ensureSeeded(env, v.xmlid, "ir.ui.view",
 			func() int {
 				if ids := env.Store.Search("ir.ui.view", "name", v.name); len(ids) > 0 {
 					return ids[0]
@@ -169,17 +225,9 @@ func SeedMetadata(env *orm.Env) error {
 			orm.Attrs{
 				"name": v.name, "model": v.model,
 				"arch_base": v.arch, "priority": v.priority,
-			})
+			}, false, true)
 		if err != nil {
 			return fmt.Errorf("seed view %s: %w", v.name, err)
-		}
-		rec, _ := env.Store.Get("ir.ui.view", id)
-		if rec["arch_base"] != v.arch {
-			if err := env.Write("ir.ui.view", []int{id}, orm.Attrs{
-				"arch_base": v.arch, "priority": v.priority, "model": v.model,
-			}); err != nil {
-				return fmt.Errorf("seed view %s: %w", v.name, err)
-			}
 		}
 	}
 

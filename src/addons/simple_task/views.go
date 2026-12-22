@@ -248,6 +248,21 @@ func bindXMLID(env *orm.Env, name, model string, id int, noupdate bool) error {
 	return nil
 }
 
+// unownedChildren returns, in id order, the records of comodel referencing
+// parentID through inverse that have no ir.model.data identifier yet.
+func unownedChildren(env *orm.Env, comodel, inverse string, parentID int) []int {
+	ids := env.Store.Search(comodel, inverse, parentID)
+	sort.Ints(ids)
+	out := ids[:0]
+	for _, cid := range ids {
+		if _, ok := env.XMLIDFor(comodel, cid); ok {
+			continue
+		}
+		out = append(out, cid)
+	}
+	return out
+}
+
 // naturalKeyID finds an existing record by the model's natural key.
 func naturalKeyID(env *orm.Env, model string, vals orm.Attrs) int {
 	m := env.Reg.Models[model]
@@ -360,15 +375,24 @@ func seedRecord(env *orm.Env, rec xmlRecord) error {
 				}
 			}
 			for _, ef := range evalFields {
-				// many2many commands (4/6) replace/link idempotently;
-				// one2many create commands (0) would duplicate children,
-				// so they only run when the record is first created.
+				// many2many commands (4/6) replace/link idempotently.
 				if ef.fd.Type != "many2many" {
 					continue
 				}
-				if err := applyEvalCommands(env, rec.model, id, ef.fd, ef.cmd); err != nil {
+				if err := applyEvalCommands(env, rec.model, id, ef.fd, ef.cmd, rec.id, false, noUpdate); err != nil {
 					return fmt.Errorf("seed %s field %s: %w", rec.id, ef.fd.Name, err)
 				}
+			}
+		}
+		// one2many create commands (0) run idempotently: existing children
+		// are resolved/adopted through their derived xmlids and bound to the
+		// module, but missing children are never recreated on refresh.
+		for _, ef := range evalFields {
+			if ef.fd.Type != "one2many" {
+				continue
+			}
+			if err := applyEvalCommands(env, rec.model, id, ef.fd, ef.cmd, rec.id, false, noUpdate); err != nil {
+				return fmt.Errorf("seed %s field %s: %w", rec.id, ef.fd.Name, err)
 			}
 		}
 		return bindXMLID(env, rec.id, rec.model, id, noUpdate)
@@ -377,14 +401,25 @@ func seedRecord(env *orm.Env, rec xmlRecord) error {
 	// Legacy adoption: databases seeded before ir.model.data have the
 	// records but no external IDs yet.
 	if existing := naturalKeyID(env, rec.model, vals); existing != 0 {
-		return bindXMLID(env, rec.id, rec.model, existing, rec.noupdate)
+		if err := bindXMLID(env, rec.id, rec.model, existing, rec.noupdate); err != nil {
+			return err
+		}
+		for _, ef := range evalFields {
+			if ef.fd.Type != "one2many" {
+				continue
+			}
+			if err := applyEvalCommands(env, rec.model, existing, ef.fd, ef.cmd, rec.id, false, rec.noupdate); err != nil {
+				return fmt.Errorf("seed %s field %s: %w", rec.id, ef.fd.Name, err)
+			}
+		}
+		return nil
 	}
 	id, err := env.Create(rec.model, vals)
 	if err != nil {
 		return fmt.Errorf("seed %s (%s): %w", rec.id, rec.model, err)
 	}
 	for _, ef := range evalFields {
-		if err := applyEvalCommands(env, rec.model, id, ef.fd, ef.cmd); err != nil {
+		if err := applyEvalCommands(env, rec.model, id, ef.fd, ef.cmd, rec.id, true, rec.noupdate); err != nil {
 			return fmt.Errorf("seed %s field %s: %w", rec.id, ef.fd.Name, err)
 		}
 	}
@@ -623,16 +658,30 @@ func (p *evalParser) parseNumber() (any, error) {
 	return n, nil
 }
 
-func applyEvalCommands(env *orm.Env, model string, id int, fd *orm.Field, cmd any) error {
+// applyEvalCommands applies a parsed eval command list to one record.
+// owner is the seed record id of the parent, used to derive stable xmlids
+// for children created by one2many commands so uninstall cleans them up.
+// For one2many, createMissing controls whether absent command children are
+// created (only on first seed of the parent); existing unowned children
+// (databases seeded before child ownership existed) are adopted by order.
+func applyEvalCommands(env *orm.Env, model string, id int, fd *orm.Field, cmd any, owner string, createMissing, noUpdate bool) error {
 	cmds, ok := cmd.([]any)
 	if !ok {
 		return fmt.Errorf("eval for field %s must be a command list", fd.Name)
 	}
 	comodel, _ := fd.Attrs["comodel"].(string)
-	resolveVal := func(v any) any {
+	var resolveVal func(any) any
+	resolveVal = func(v any) any {
 		if r, ok := v.(refID); ok {
 			rid, _ := strconv.Atoi(string(r))
 			return rid
+		}
+		if m, ok := v.(map[string]any); ok {
+			out := make(map[string]any, len(m))
+			for k, x := range m {
+				out[k] = resolveVal(x)
+			}
+			return out
 		}
 		return v
 	}
@@ -670,7 +719,8 @@ func applyEvalCommands(env *orm.Env, model string, id int, fd *orm.Field, cmd an
 		return env.Write(model, []int{id}, orm.Attrs{fd.Name: list})
 	case "one2many":
 		inverse, _ := fd.Attrs["inverse"].(string)
-		for _, c := range cmds {
+		unowned := unownedChildren(env, comodel, inverse, id)
+		for idx, c := range cmds {
 			tuple, ok := c.([]any)
 			if !ok || len(tuple) < 3 {
 				return fmt.Errorf("bad one2many command %v", c)
@@ -682,11 +732,30 @@ func applyEvalCommands(env *orm.Env, model string, id int, fd *orm.Field, cmd an
 			if !ok {
 				return fmt.Errorf("one2many create command needs a dict")
 			}
+			childName := fmt.Sprintf("%s_%s_%d", owner, fd.Name, idx)
+			if _, _, found := xmlidTarget(env, moduleName+"."+childName); found {
+				continue
+			}
 			vals := orm.Attrs{inverse: id}
 			for k, v := range dict {
 				vals[k] = resolveVal(v)
 			}
-			if _, err := env.Create(comodel, vals); err != nil {
+			if len(unowned) > 0 {
+				cid := unowned[0]
+				unowned = unowned[1:]
+				if err := bindXMLID(env, childName, comodel, cid, noUpdate); err != nil {
+					return err
+				}
+				continue
+			}
+			if !createMissing {
+				continue
+			}
+			cid, err := env.Create(comodel, vals)
+			if err != nil {
+				return err
+			}
+			if err := bindXMLID(env, childName, comodel, cid, noUpdate); err != nil {
 				return err
 			}
 		}

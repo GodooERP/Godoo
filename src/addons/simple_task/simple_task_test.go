@@ -1,6 +1,7 @@
 package simpletask
 
 import (
+	"fmt"
 	"testing"
 
 	"godoo/internal/addons/base"
@@ -271,7 +272,7 @@ func TestDisableModuleRemovesSeededRecords(t *testing.T) {
 	if want := []string{"simple_task"}; len(en.Removed) != 1 || en.Removed[0] != want[0] {
 		t.Fatalf("Removed = %v, want %v", en.Removed, want)
 	}
-	for _, model := range []string{"simple.task", "simple.project", "simple.tag", "simple.category", "ir.ui.view", "ir.actions.act_window", "ir.ui.menu"} {
+	for _, model := range []string{"simple.task", "simple.task.line", "simple.project", "simple.tag", "simple.category", "ir.ui.view", "ir.actions.act_window", "ir.ui.menu"} {
 		if left := len(store.All(model)); left != 0 {
 			t.Fatalf("%s still has %d records after disabling simple_task", model, left)
 		}
@@ -281,4 +282,80 @@ func TestDisableModuleRemovesSeededRecords(t *testing.T) {
 			t.Fatalf("simple_task xmlid survived module removal: %v", rec)
 		}
 	}
+}
+
+// TestSeedOwnsOne2ManyChildren: children created by one2many eval commands
+// get deterministic simple_task xmlids derived from the parent record id so
+// module uninstall removes them with the parent, and a later seed does not
+// duplicate them.
+func TestSeedOwnsOne2ManyChildren(t *testing.T) {
+	env := seededEnv(t)
+	lines := env.Store.All("simple.task.line")
+	if len(lines) != 2 {
+		t.Fatalf("seeded task lines = %d, want 2", len(lines))
+	}
+	for i := 0; i < 2; i++ {
+		xmlid := fmt.Sprintf("simple_task.task_design_landing_line_ids_%d", i)
+		row, ok := env.LookupXMLID(xmlid)
+		if !ok || row.Model != "simple.task.line" || row.ResID == 0 {
+			t.Fatalf("%s = %+v ok=%v", xmlid, row, ok)
+		}
+		if _, exists := lines[row.ResID]; !exists {
+			t.Fatalf("%s points at missing line %d", xmlid, row.ResID)
+		}
+	}
+	if err := Seed(env); err != nil {
+		t.Fatal(err)
+	}
+	if got := len(env.Store.All("simple.task.line")); got != 2 {
+		t.Fatalf("task lines after reseed = %d, want 2 (no duplicates)", got)
+	}
+}
+
+// TestSeedAdoptsLegacyOne2ManyChildren: children created by a seed before
+// child ownership existed have no xmlids; the next seed adopts them in id
+// order and binds their derived xmlids without touching their values.
+func TestSeedAdoptsLegacyOne2ManyChildren(t *testing.T) {
+	env := seededEnv(t)
+	for id, rec := range env.Store.All("ir.model.data") {
+		if rec["model"] == "simple.task.line" {
+			if err := env.Store.Delete("ir.model.data", id); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	before := env.Store.All("simple.task.line")
+	if err := Seed(env); err != nil {
+		t.Fatal(err)
+	}
+	after := env.Store.All("simple.task.line")
+	if len(after) != len(before) {
+		t.Fatalf("task lines after adoption = %d, want %d", len(after), len(before))
+	}
+	for i := 0; i < len(before); i++ {
+		xmlid := fmt.Sprintf("simple_task.task_design_landing_line_ids_%d", i)
+		row, ok := env.LookupXMLID(xmlid)
+		if !ok || row.Model != "simple.task.line" {
+			t.Fatalf("%s not adopted: %+v ok=%v", xmlid, row, ok)
+		}
+		if _, exists := before[row.ResID]; !exists {
+			t.Fatalf("%s adopted unexpected line %d", xmlid, row.ResID)
+		}
+	}
+}
+
+func seededEnv(t *testing.T) *orm.Env {
+	t.Helper()
+	env := testEnv(t)
+	adminID, err := env.Create("res.users", orm.Attrs{"login": "admin", "name": "Administrator"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := env.SetXMLID("base", "user_admin", "res.users", adminID, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := Seed(env); err != nil {
+		t.Fatal(err)
+	}
+	return env
 }

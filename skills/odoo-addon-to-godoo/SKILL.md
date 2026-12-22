@@ -101,8 +101,11 @@ preserve Go numeric types.
   through `env.Ref` (never special-case logins or keep a local refs map).
   Records flagged `noupdate="1"` keep user edits across seeds; the rest are
   refreshed from XML. Legacy records without an xmlid are adopted by natural
-  key once and then bound. Verify two consecutive `Seed` calls do not
-  duplicate records.
+  key once and then bound. Records nested under a parent via one2many
+  `eval` create commands also need ownership: derive a deterministic child
+  id (`<parent id>_<field>_<index>`) and bind it too, otherwise disabling
+  the module removes the parent and leaves orphan children. Verify two
+  consecutive `Seed` calls do not duplicate records.
 - Views referencing fields that do not exist yet fail at seed/spec time; either
   port the field (even as a deferred stub, as `simple_task` does for binaries)
   or trim the view and record the gap.

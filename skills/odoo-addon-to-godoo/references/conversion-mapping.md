@@ -121,7 +121,10 @@ The seeder is the constraint. What `simple_task`'s seeder handles:
   keys, numbers, strings, `ref('xmlid')` only — no Python expressions);
   a bare `ref` (no dot) is resolved relative to the module, `base.user_admin`
   and other dotted refs go through `ir.model.data`;
-- many2many `eval` commands `4` and `6`; one2many `eval` command `0` (create);
+- many2many `eval` commands `4` and `6`; one2many `eval` command `0` (create,
+  child bound to `<parent id>_<field>_<index>` in the module namespace; on
+  reseed existing children are resolved/adopted through those ids instead of
+  being recreated);
 - `<menuitem>` with `id`, `name`, `parent`, `action`, `sequence`
   (only `ir.actions.act_window,<id>` action refs);
 - views with `<templates>` kanban blocks inside `arch` are carried through as
@@ -132,8 +135,10 @@ The seeder is the constraint. What `simple_task`'s seeder handles:
   `name`+`res_model`, views `name`+`model`, menus `name`+`parent`) only when
   no xmlid exists, then creates. `noupdate="1"` (file `<odoo noupdate="1">`,
   per-record override, or the stored row) preserves user edits and skips
-  refresh; regular records are updated from XML on each seed (scalar fields
-  and many2many commands; one2many create commands only on first create).
+  refresh; regular records are updated from XML on each seed (scalar fields,
+  many2many commands, and one2many child ownership/adoption without duplicate
+  creation). Code-owned metadata (base actions, menus, system views) is
+  `noupdate=false` and rewritten on boot when it differs from code.
 
 ## External IDs (`ir.model.data`)
 

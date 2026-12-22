@@ -143,11 +143,12 @@ func ResolveEnablement(env *Env, all map[string]*Module) (*Enablement, error) {
 		}
 	}
 
+	var removing []string
 	for _, name := range names {
 		if activeSet[name] {
 			continue
 		}
-		id, hasRow := rows[name]
+		_, hasRow := rows[name]
 		if !hasRow {
 			if _, err := env.Create("ir.module.module", Attrs{
 				"name": name, "state": ModuleUninstalled,
@@ -157,12 +158,31 @@ func ResolveEnablement(env *Env, all map[string]*Module) (*Enablement, error) {
 			continue
 		}
 		if states[name] == ModuleToRemove {
-			// Uninstall removes the module's external identifiers and the
-			// records they own, like Odoo's uninstall data cleanup.
-			if _, err := cleanupModuleXMLIDs(env, name); err != nil {
+			removing = append(removing, name)
+		}
+	}
+	if len(removing) > 0 {
+		// Uninstall removes each module's external identifiers and the
+		// records they own, like Odoo's uninstall data cleanup. Compose a
+		// cleanup registry that also contains the modules being removed so
+		// their records are unlinked through the ORM (delegate records and
+		// recompute state included), not deleted as raw store rows.
+		cleanupMods := append(append([]string(nil), active...), removing...)
+		cleanupReg, err := LoadRegistry(all, cleanupMods)
+		if err != nil {
+			return nil, fmt.Errorf("load cleanup registry: %w", err)
+		}
+		cleanupEnv := NewEnvironmentWithStore(cleanupReg, env.Store)
+		for _, name := range removing {
+			if _, err := cleanupModuleXMLIDs(cleanupEnv, name); err != nil {
 				return nil, err
 			}
-			if err := env.Write("ir.module.module", []int{id}, Attrs{
+		}
+		if err := cleanupEnv.Flush(); err != nil {
+			return nil, fmt.Errorf("cleanup module data: %w", err)
+		}
+		for _, name := range removing {
+			if err := env.Write("ir.module.module", []int{rows[name]}, Attrs{
 				"state": ModuleUninstalled,
 			}); err != nil {
 				return nil, fmt.Errorf("disable module %s: %w", name, err)
@@ -179,6 +199,9 @@ func ResolveEnablement(env *Env, all map[string]*Module) (*Enablement, error) {
 		case ModuleInstalled, ModuleToInstall, ModuleToRemove:
 			out.Unknown = append(out.Unknown, name)
 		}
+	}
+	if err := env.Flush(); err != nil {
+		return nil, fmt.Errorf("resolve enablement: %w", err)
 	}
 	return out, nil
 }
