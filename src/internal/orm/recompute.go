@@ -17,7 +17,23 @@ import (
 )
 
 // Search returns ids of model where field == val (used to follow one2many).
+// Searching a delegated proxy field searches the delegate model and maps
+// matching delegate ids back to host records through the delegate link.
 func (e *Env) Search(model, field string, val any) []int {
+	m := e.Reg.Models[model]
+	if m == nil {
+		return nil
+	}
+	if fd := m.Fields[field]; fd != nil && fd.DelegatedFrom != "" {
+		delegateIDs := e.Search(fd.DelegatedFrom, field, val)
+		var out []int
+		for _, did := range delegateIDs {
+			out = append(out, e.Store.Search(model, fd.DelegatedField, did)...)
+		}
+		out = dedupe(out)
+		sort.Ints(out)
+		return out
+	}
 	return e.Store.Search(model, field, val)
 }
 
@@ -110,7 +126,8 @@ func (e *Env) mark(model, field string, ids []int) {
 }
 
 // Write updates fields on records and queues dependent recomputes and
-// constraints. Nothing is recomputed until Flush.
+// constraints. Nothing is recomputed until Flush. Delegated proxy fields are
+// routed to the delegate record through its m2o link.
 func (e *Env) Write(model string, ids []int, vals Attrs) error {
 	m := e.Reg.Models[model]
 	if m == nil {
@@ -126,7 +143,8 @@ func (e *Env) Write(model string, ids []int, vals Attrs) error {
 			return fmt.Errorf("%s has no field %q", model, field)
 		}
 	}
-	for field, v := range vals {
+	own, groups := splitDelegated(m, vals)
+	for field, v := range own {
 		// Mark before AND after: moving a line from order A to order B must
 		// recompute both A (old value) and B (new value).
 		e.mark(model, field, ids)
@@ -152,29 +170,70 @@ func (e *Env) Write(model string, ids []int, vals Attrs) error {
 			}
 		}
 	}
+	// Route delegated fields to each host record's delegate.
+	for _, g := range groups {
+		for _, id := range ids {
+			rec, ok := e.Store.Get(model, id)
+			if !ok {
+				continue
+			}
+			did, ok := ToInt(rec[g.field])
+			if !ok || did == 0 {
+				return fmt.Errorf("%s#%d has no %s record for delegated fields", model, id, g.field)
+			}
+			if err := e.Write(g.model, []int{did}, g.vals); err != nil {
+				return err
+			}
+		}
+	}
 	e.queueConstraints(model, stringKeys(vals), ids)
 	return nil
 }
 
 // Create inserts a record, applying field defaults (including DefaultFn)
 // for fields the caller did not supply, and queues recomputes/constraints.
+// Delegated fields are written to (and, when no delegate link id is given,
+// create) the delegate record through the `_inherits` m2o link.
 func (e *Env) Create(model string, vals Attrs) (int, error) {
 	m := e.Reg.Models[model]
 	if m == nil {
 		return 0, fmt.Errorf("unknown model %q", model)
 	}
-	rec := Attrs{}
-	for field, v := range vals {
+	for field := range vals {
 		if _, ok := m.Fields[field]; !ok {
 			return 0, fmt.Errorf("%s has no field %q", model, field)
 		}
+	}
+	own, groups := splitDelegated(m, vals)
+	for _, g := range groups {
+		if existing, ok := ToInt(own[g.field]); ok && existing != 0 {
+			// Caller supplied an existing delegate record id: reuse it.
+			if len(g.vals) > 0 {
+				if err := e.Write(g.model, []int{existing}, g.vals); err != nil {
+					return 0, err
+				}
+			}
+			continue
+		}
+		did, err := e.Create(g.model, g.vals)
+		if err != nil {
+			return 0, err
+		}
+		own[g.field] = did
+	}
+	rec := Attrs{}
+	for field, v := range own {
 		rec[field] = v
 	}
 	for _, fn := range m.order {
-		if _, given := vals[fn]; given {
+		fd := m.Fields[fn]
+		if fd.DelegatedFrom != "" {
+			continue // defaults live on the delegate record
+		}
+		if _, given := rec[fn]; given {
 			continue
 		}
-		if d, ok := m.Fields[fn].Attrs["default"]; ok {
+		if d, ok := fd.Attrs["default"]; ok {
 			if f, isFn := d.(DefaultFn); isFn {
 				d = f(e)
 			}
@@ -210,26 +269,66 @@ func (e *Env) Create(model string, vals Attrs) (int, error) {
 	if err := e.Store.Put(model, id, rec); err != nil {
 		return 0, err
 	}
-	for field := range vals {
+	for field := range own {
 		e.mark(model, field, []int{id})
 	}
 	for _, fn := range m.order { // stored computed fields start dirty
-		if _, ok := m.Fields[fn].Attrs["compute"]; ok {
+		fd := m.Fields[fn]
+		if fd.DelegatedFrom != "" {
+			continue
+		}
+		if _, ok := fd.Attrs["compute"]; ok {
 			e.enqueue(fieldKey{model, fn}, []int{id})
 		}
 	}
-	e.queueConstraints(model, stringKeys(rec), []int{id})
+	constrFields := stringKeys(rec)
+	if len(vals) > 0 {
+		for _, fn := range stringKeys(vals) {
+			constrFields = append(constrFields, fn)
+		}
+	}
+	e.queueConstraints(model, constrFields, []int{id})
 	return id, nil
 }
 
 // Unlink deletes records after resolving dependents (inverse values are
-// still needed to queue recomputes on the parent side).
+// still needed to queue recomputes on the parent side). Delegate records
+// created through `_inherits` are removed when no remaining host record
+// references them.
 func (e *Env) Unlink(model string, ids []int) error {
 	m := e.Reg.Models[model]
 	if m == nil {
 		return fmt.Errorf("unknown model %q", model)
 	}
+	type delegateRef struct {
+		model string
+		field string
+		id    int
+	}
+	var refs []delegateRef
+	if len(m.delegates) > 0 {
+		seen := map[delegateRef]bool{}
+		for _, d := range m.delegates {
+			for _, id := range ids {
+				rec, ok := e.Store.Get(model, id)
+				if !ok {
+					continue
+				}
+				if did, ok := ToInt(rec[d.Field]); ok && did != 0 {
+					r := delegateRef{d.Model, d.Field, did}
+					if !seen[r] {
+						seen[r] = true
+						refs = append(refs, r)
+					}
+				}
+			}
+		}
+	}
 	for _, fn := range m.order {
+		fd := m.Fields[fn]
+		if fd.DelegatedFrom != "" {
+			continue
+		}
 		e.mark(model, fn, ids)
 	}
 	for _, id := range ids {
@@ -242,6 +341,21 @@ func (e *Env) Unlink(model string, ids []int) error {
 			for _, id := range ids {
 				delete(e.todo[k], id)
 			}
+		}
+	}
+	// Remove now-unreferenced delegate records (recursively for chains).
+	sort.Slice(refs, func(i, j int) bool {
+		if refs[i].model != refs[j].model {
+			return refs[i].model < refs[j].model
+		}
+		return refs[i].id < refs[j].id
+	})
+	for _, r := range refs {
+		if len(e.Store.Search(model, r.field, r.id)) > 0 {
+			continue
+		}
+		if err := e.Unlink(r.model, []int{r.id}); err != nil {
+			return err
 		}
 	}
 	return nil

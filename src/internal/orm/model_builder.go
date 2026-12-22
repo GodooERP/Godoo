@@ -24,6 +24,19 @@ func (b ModelBuilder) Mixin(names ...string) ModelBuilder {
 	return b
 }
 
+// Delegates declares Odoo-style `_inherits` delegation: delegate model ->
+// many2one field on this model. The delegate's fields are exposed as proxy
+// fields stored on the delegate record (see delegation.go).
+func (b ModelBuilder) Delegates(delegates map[string]string) ModelBuilder {
+	if b.def.Delegates == nil {
+		b.def.Delegates = map[string]string{}
+	}
+	for model, field := range delegates {
+		b.def.Delegates[model] = field
+	}
+	return b
+}
+
 // Fields adds field definitions and registers compute methods from
 // computed fields.
 func (b ModelBuilder) Fields(fields ...FieldBuilder) ModelBuilder {
