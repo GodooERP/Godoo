@@ -52,6 +52,10 @@ type Module struct {
 	Name    string
 	Depends []string
 	Models  []ModelDef
+	// AutoInstall enables the module by default on a fresh database (when no
+	// persisted ir.module.module row exists yet), the Odoo auto_install
+	// analogue. Once a row exists its state decides.
+	AutoInstall bool
 }
 
 // ---------------------------------------------------------------------
@@ -127,11 +131,15 @@ type RankEntry struct {
 // Registry is the built, immutable-after-LoadRegistry model registry for
 // the single supported database.
 type Registry struct {
-	Models   map[string]*Model
-	Loaded   []string
-	triggers map[string][]Trigger // "model.field" -> computed fields to recompute
-	deps     map[fieldKey][]fieldKey
-	rank     map[fieldKey]int
+	Models map[string]*Model
+	Loaded []string
+	// Available maps every discovered module (enabled or not) to its declared
+	// direct dependencies, so the enablement RPCs can walk the full module
+	// graph without the disabled modules being composed.
+	Available map[string][]string
+	triggers  map[string][]Trigger // "model.field" -> computed fields to recompute
+	deps      map[fieldKey][]fieldKey
+	rank      map[fieldKey]int
 }
 
 // LoadRegistry builds a registry from the installed modules and their
@@ -142,6 +150,10 @@ func LoadRegistry(all map[string]*Module, install []string) (*Registry, error) {
 		return nil, err
 	}
 	r := &Registry{Models: map[string]*Model{}}
+	r.Available = make(map[string][]string, len(all))
+	for name, mod := range all {
+		r.Available[name] = append([]string(nil), mod.Depends...)
+	}
 	for _, mod := range mods {
 		r.Loaded = append(r.Loaded, mod.Name)
 		for _, d := range mod.Models {

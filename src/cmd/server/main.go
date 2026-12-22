@@ -19,8 +19,8 @@ import (
 	"syscall"
 	"time"
 
+	_ "godoo/addons/simple_task" // compiled-in addon: init registers the module + seed
 	"godoo/internal/addons/base"
-	"godoo/addons/simple_task"
 	"godoo/internal/addons/web"
 	"godoo/internal/assets"
 	"godoo/internal/config"
@@ -139,20 +139,49 @@ func run() error {
 		slog.Info("discovered addon", "name", manifest.Name,
 			"depends", manifest.Depends, "modules", manifest.Modules)
 	}
-	reg, err := orm.LoadRegistry(discovered, []string{"base", "simple_task"})
+	pgStore := store.NewPGStore(pool)
+
+	// On-demand enablement: every addon is compiled in, but only the modules
+	// recorded as enabled in ir.module.module are composed into the registry.
+	// Bootstrap with base alone to reconcile that persisted state, then load
+	// the dependency-closed active set.
+	bootstrap, err := orm.LoadRegistry(discovered, []string{"base"})
+	if err != nil {
+		return fmt.Errorf("load bootstrap registry: %w", err)
+	}
+	enablement, err := orm.ResolveEnablement(orm.NewEnvironmentWithStore(bootstrap, pgStore), discovered)
+	if err != nil {
+		return fmt.Errorf("resolve module enablement: %w", err)
+	}
+	for _, name := range enablement.Applied {
+		slog.Info("module enabled", "name", name)
+	}
+	for _, name := range enablement.Removed {
+		slog.Info("module disabled", "name", name)
+	}
+	for _, name := range enablement.Unknown {
+		slog.Warn("module recorded in database is not compiled into this build; ignored", "name", name)
+	}
+	reg, err := orm.LoadRegistry(discovered, enablement.Active)
 	if err != nil {
 		return fmt.Errorf("load registry: %w", err)
 	}
-	pgStore := store.NewPGStore(pool)
+	slog.Info("modules active", "modules", reg.Loaded)
 	newEnv := func() *orm.Env { return orm.NewEnvironmentWithStore(reg, pgStore) }
 	if err := webroutes.SeedAdmin(newEnv()); err != nil {
 		return err
 	}
-	if err := webroutes.SeedMetadata(newEnv(), reg.Loaded); err != nil {
+	if err := webroutes.SeedMetadata(newEnv()); err != nil {
 		return err
 	}
-	if err := simpletask.Seed(newEnv()); err != nil {
-		return err
+	for _, name := range reg.Loaded {
+		seed := orm.SeedFor(name)
+		if seed == nil {
+			continue
+		}
+		if err := seed(newEnv()); err != nil {
+			return fmt.Errorf("seed module %s: %w", name, err)
+		}
 	}
 
 	mux := http.NewServeMux()

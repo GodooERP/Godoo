@@ -6,48 +6,108 @@ import (
 	"godoo/internal/orm"
 )
 
-// SeedMetadata installs framework metadata records (module registry rows,
-// a Users action/menu, res.users list/form views) on first boot. It is
-// idempotent: existing records are never duplicated or reset.
-func SeedMetadata(env *orm.Env, loadedModules []string) error {
-	for _, name := range loadedModules {
-		if ids := env.Store.Search("ir.module.module", "name", name); len(ids) == 0 {
-			if _, err := env.Create("ir.module.module", orm.Attrs{
-				"name": name, "state": "installed",
-			}); err != nil {
-				return fmt.Errorf("seed module %s: %w", name, err)
-			}
+// ensureSeeded resolves a base metadata record by its external ID, falling
+// back to the legacy natural-key lookup (databases seeded before
+// ir.model.data existed) or creating it, then binds the xmlid to the row.
+func ensureSeeded(env *orm.Env, xmlid, model string, legacy func() int, createVals orm.Attrs) (int, error) {
+	if row, ok := env.LookupXMLID(xmlid); ok {
+		if _, exists := env.Store.Get(row.Model, row.ResID); exists {
+			return row.ResID, nil
 		}
 	}
-
-	// Users action (act_window on res.users).
-	actionID := 0
-	if ids := env.Store.Search("ir.actions.act_window", "res_model", "res.users"); len(ids) > 0 {
-		actionID = ids[0]
-	} else {
+	id := 0
+	if legacy != nil {
+		id = legacy()
+	}
+	if id == 0 {
 		var err error
-		actionID, err = env.Create("ir.actions.act_window", orm.Attrs{
-			"name": "Users", "res_model": "res.users", "view_mode": "list,form",
-		})
+		id, err = env.Create(model, createVals)
 		if err != nil {
-			return fmt.Errorf("seed users action: %w", err)
+			return 0, err
 		}
 	}
+	module, name, ok := orm.SplitXMLID(xmlid)
+	if !ok {
+		return 0, fmt.Errorf("invalid xmlid %q", xmlid)
+	}
+	if err := env.SetXMLID(module, name, model, id, true); err != nil {
+		return 0, err
+	}
+	return id, nil
+}
 
-	// Settings app menu + Users child menu.
-	if ids := env.Store.Search("ir.ui.menu", "name", "Settings"); len(ids) == 0 {
-		appID, err := env.Create("ir.ui.menu", orm.Attrs{
-			"name": "Settings", "sequence": 10,
-		})
+// SeedMetadata installs framework base metadata records (Users/Apps actions
+// and menus, system views) and binds their base.* external IDs on first
+// boot. It is idempotent: existing records are reused (by external ID, or
+// legacy natural key), never duplicated. Module rows in ir.module.module are
+// managed by orm.ResolveEnablement, not here.
+func SeedMetadata(env *orm.Env) error {
+	// Users action (act_window on res.users).
+	actionID, err := ensureSeeded(env, "base.action_res_users", "ir.actions.act_window",
+		func() int {
+			if ids := env.Store.Search("ir.actions.act_window", "res_model", "res.users"); len(ids) > 0 {
+				return ids[0]
+			}
+			return 0
+		},
+		orm.Attrs{"name": "Users", "res_model": "res.users", "view_mode": "list,form"})
+	if err != nil {
+		return fmt.Errorf("seed users action: %w", err)
+	}
+
+	// Apps action (act_window on ir.module.module): the on-demand enablement
+	// list of every compiled-in addon.
+	appsActionID, err := ensureSeeded(env, "base.action_ir_module_module", "ir.actions.act_window",
+		func() int {
+			if ids := env.Store.Search("ir.actions.act_window", "res_model", "ir.module.module"); len(ids) > 0 {
+				return ids[0]
+			}
+			return 0
+		},
+		orm.Attrs{"name": "Apps", "res_model": "ir.module.module", "view_mode": "list,form"})
+	if err != nil {
+		return fmt.Errorf("seed apps action: %w", err)
+	}
+
+	// Settings app menu + Users and Apps child menus. Legacy lookup matches
+	// by name (and parent for child menus) so existing databases pick up
+	// newer menus.
+	settingsID, err := ensureSeeded(env, "base.menu_settings", "ir.ui.menu",
+		func() int {
+			if ids := env.Store.Search("ir.ui.menu", "name", "Settings"); len(ids) > 0 {
+				return ids[0]
+			}
+			return 0
+		},
+		orm.Attrs{"name": "Settings", "sequence": 10})
+	if err != nil {
+		return fmt.Errorf("seed settings menu: %w", err)
+	}
+	ensureMenu := func(xmlid, name string, sequence int, action string) error {
+		_, err := ensureSeeded(env, xmlid, "ir.ui.menu",
+			func() int {
+				for _, id := range env.Store.Search("ir.ui.menu", "name", name) {
+					rec, _ := env.Store.Get("ir.ui.menu", id)
+					if parent, _ := orm.ToInt(rec["parent_id"]); parent == settingsID {
+						return id
+					}
+				}
+				return 0
+			},
+			orm.Attrs{
+				"name": name, "parent_id": settingsID, "sequence": sequence,
+				"action": action,
+			})
 		if err != nil {
-			return fmt.Errorf("seed settings menu: %w", err)
+			return fmt.Errorf("seed %s menu: %w", name, err)
 		}
-		if _, err := env.Create("ir.ui.menu", orm.Attrs{
-			"name": "Users", "parent_id": appID, "sequence": 10,
-			"action": fmt.Sprintf("ir.actions.act_window,%d", actionID),
-		}); err != nil {
-			return fmt.Errorf("seed users menu: %w", err)
-		}
+		return nil
+	}
+	if err := ensureMenu("base.menu_users", "Users", 10, fmt.Sprintf("ir.actions.act_window,%d", actionID)); err != nil {
+		return err
+	}
+	if err := ensureMenu("base.menu_apps", "Apps", 20, fmt.Sprintf("ir.actions.act_window,%d", appsActionID)); err != nil {
+		return err
 	}
 
 	// System views, upserted by name: databases created before a view
@@ -85,32 +145,41 @@ func SeedMetadata(env *orm.Env, loadedModules []string) error {
 		`<button name="preference_cancel" string="Discard" special="cancel" data-hotkey="x" class="btn-secondary"/></footer>` +
 		`</sheet></form>`
 	views := []struct {
+		xmlid    string
 		name     string
 		model    string
 		arch     string
 		priority int
 	}{
-		{"res.users.list", "res.users", `<list string="Users"><field name="login"/><field name="name"/><field name="active"/><field name="company_id"/></list>`, 16},
-		{"res.users.form", "res.users", `<form string="User"><field name="login"/><field name="name"/><field name="lang"/><field name="company_id"/><field name="active"/></form>`, 16},
-		{"res.users.preferences.form", "res.users", prefsArch, 18},
-		{"change.password.own.form", "change.password.own", `<form string="Change Password"><group><field name="new_password" password="True" required="1"/><field name="confirm_password" password="True" required="1"/></group><footer><button name="change_password" type="object" string="Change Password" class="btn-primary" data-hotkey="q"/><button special="cancel" string="Cancel" class="btn-secondary" data-hotkey="x"/></footer></form>`, 16},
+		{"base.view_users_list", "res.users.list", "res.users", `<list string="Users"><field name="login"/><field name="name"/><field name="active"/><field name="company_id"/></list>`, 16},
+		{"base.view_users_form", "res.users.form", "res.users", `<form string="User"><field name="login"/><field name="name"/><field name="lang"/><field name="company_id"/><field name="active"/></form>`, 16},
+		{"base.view_users_preferences_form", "res.users.preferences.form", "res.users", prefsArch, 18},
+		{"base.view_change_password_own_form", "change.password.own.form", "change.password.own", `<form string="Change Password"><group><field name="new_password" password="True" required="1"/><field name="confirm_password" password="True" required="1"/></group><footer><button name="change_password" type="object" string="Change Password" class="btn-primary" data-hotkey="q"/><button special="cancel" string="Cancel" class="btn-secondary" data-hotkey="x"/></footer></form>`, 16},
+		{"base.view_module_list", "ir.module.module.list", "ir.module.module", `<list string="Apps" create="0" delete="0"><field name="name" readonly="1"/><field name="state" readonly="1"/><button name="button_install" type="object" string="Enable" class="btn-primary" invisible="state not in ('uninstalled', 'to remove')"/><button name="button_uninstall" type="object" string="Disable" class="btn-secondary" invisible="state not in ('installed', 'to install')"/></list>`, 16},
+		{"base.view_module_form", "ir.module.module.form", "ir.module.module", `<form string="App" create="0" delete="0"><header><button name="button_install" type="object" string="Enable" class="btn-primary" invisible="state not in ('uninstalled', 'to remove')"/><button name="button_uninstall" type="object" string="Disable" class="btn-secondary" invisible="state not in ('installed', 'to install')"/></header><sheet><group><field name="name" readonly="1"/><field name="state" readonly="1"/><field name="latest_version" readonly="1"/></group></sheet></form>`, 16},
 	}
 	for _, v := range views {
-		if ids := env.Store.Search("ir.ui.view", "name", v.name); len(ids) > 0 {
-			rec, _ := env.Store.Get("ir.ui.view", ids[0])
-			if rec["arch_base"] != v.arch {
-				if err := env.Write("ir.ui.view", []int{ids[0]}, orm.Attrs{
-					"arch_base": v.arch, "priority": v.priority, "model": v.model,
-				}); err != nil {
-					return fmt.Errorf("seed view %s: %w", v.name, err)
+		id, err := ensureSeeded(env, v.xmlid, "ir.ui.view",
+			func() int {
+				if ids := env.Store.Search("ir.ui.view", "name", v.name); len(ids) > 0 {
+					return ids[0]
 				}
-			}
-			continue
-		}
-		if _, err := env.Create("ir.ui.view", orm.Attrs{
-			"name": v.name, "model": v.model, "arch_base": v.arch, "priority": v.priority,
-		}); err != nil {
+				return 0
+			},
+			orm.Attrs{
+				"name": v.name, "model": v.model,
+				"arch_base": v.arch, "priority": v.priority,
+			})
+		if err != nil {
 			return fmt.Errorf("seed view %s: %w", v.name, err)
+		}
+		rec, _ := env.Store.Get("ir.ui.view", id)
+		if rec["arch_base"] != v.arch {
+			if err := env.Write("ir.ui.view", []int{id}, orm.Attrs{
+				"arch_base": v.arch, "priority": v.priority, "model": v.model,
+			}); err != nil {
+				return fmt.Errorf("seed view %s: %w", v.name, err)
+			}
 		}
 	}
 

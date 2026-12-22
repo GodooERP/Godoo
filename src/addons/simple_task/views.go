@@ -99,6 +99,13 @@ func (n *xmlNode) serialize() string {
 }
 
 // --- record seeding ---
+//
+// Seed records are identified through ir.model.data (external IDs
+// "simple_task.<record id>"); ref=/eval ref() resolve through the same
+// table. Records flagged noupdate keep user edits across reboots; the
+// others are updated from XML on each seed (Odoo module-upgrade shape).
+
+const moduleName = "simple_task"
 
 type xmlField struct {
 	name  string
@@ -110,23 +117,41 @@ type xmlField struct {
 }
 
 type xmlRecord struct {
-	id     string
-	model  string
-	fields []xmlField
+	id       string
+	model    string
+	noupdate bool
+	fields   []xmlField
 }
 
 type xmlMenu struct {
 	id, name, parent, action string
 	sequence                 int
+	noupdate                 bool
+}
+
+func isTruthy(s string) bool {
+	return s == "1" || strings.EqualFold(s, "true")
 }
 
 func parseRecords(root *xmlNode) (records []xmlRecord, menus []xmlMenu) {
+	// The document element carries the file-wide noupdate flag.
+	doc := root
+	if len(root.Children) == 1 && root.Children[0].Name == "odoo" {
+		doc = root.Children[0]
+	}
+	defaultNoUpdate := isTruthy(doc.attr("noupdate"))
+	noupdateOf := func(n *xmlNode) bool {
+		if v := n.attr("noupdate"); v != "" {
+			return isTruthy(v)
+		}
+		return defaultNoUpdate
+	}
 	var walk func(n *xmlNode)
 	walk = func(n *xmlNode) {
 		for _, c := range n.Children {
 			switch c.Name {
 			case "record":
-				rec := xmlRecord{id: c.attr("id"), model: c.attr("model")}
+				rec := xmlRecord{id: c.attr("id"), model: c.attr("model"), noupdate: noupdateOf(c)}
 				for _, f := range c.Children {
 					if f.Name != "field" {
 						continue
@@ -144,78 +169,83 @@ func parseRecords(root *xmlNode) (records []xmlRecord, menus []xmlMenu) {
 				seq, _ := strconv.Atoi(c.attr("sequence"))
 				menus = append(menus, xmlMenu{
 					id: c.attr("id"), name: c.attr("name"), parent: c.attr("parent"),
-					action: c.attr("action"), sequence: seq,
+					action: c.attr("action"), sequence: seq, noupdate: noupdateOf(c),
 				})
 			default:
 				walk(c)
 			}
 		}
 	}
-	walk(root)
+	walk(doc)
 	return records, menus
 }
 
-// Seed installs view/menu/action records and demo data at boot.
-// Idempotent: existing records (by natural key) are reused by xmlid.
+// Seed installs view/menu/action records and demo data at boot, binding
+// each record to simple_task.<id> in ir.model.data. Idempotent: existing
+// records are reused by xmlid (or legacy natural key) and only updated when
+// not flagged noupdate.
 func Seed(env *orm.Env) error {
-	refs := map[string]int{}
-	viewsContent, err := seedFS.ReadFile(viewsPath)
-	if err != nil {
-		return err
-	}
-	vroot, err := parseXML(string(viewsContent))
-	if err != nil {
-		return fmt.Errorf("parse %s: %w", viewsPath, err)
-	}
-	vrecords, vmenus := parseRecords(vroot)
-	for _, rec := range vrecords {
-		id, err := seedRecord(env, rec, refs)
+	for _, path := range []string{viewsPath, demoPath} {
+		content, err := seedFS.ReadFile(path)
 		if err != nil {
 			return err
 		}
-		refs[rec.id] = id
-	}
-	for _, menu := range vmenus {
-		id, err := seedMenu(env, menu, refs)
+		root, err := parseXML(string(content))
 		if err != nil {
+			return fmt.Errorf("parse %s: %w", path, err)
+		}
+		records, menus := parseRecords(root)
+		for _, rec := range records {
+			if err := seedRecord(env, rec); err != nil {
+				return err
+			}
+		}
+		for _, menu := range menus {
+			if err := seedMenu(env, menu); err != nil {
+				return err
+			}
+		}
+		if err := env.Flush(); err != nil {
 			return err
 		}
-		refs[menu.id] = id
 	}
-	if err := env.Flush(); err != nil {
-		return err
-	}
-
-	demoContent, err := seedFS.ReadFile(demoPath)
-	if err != nil {
-		return err
-	}
-	droot, err := parseXML(string(demoContent))
-	if err != nil {
-		return fmt.Errorf("parse %s: %w", demoPath, err)
-	}
-	drecords, _ := parseRecords(droot)
-	for _, rec := range drecords {
-		id, err := seedRecord(env, rec, refs)
-		if err != nil {
-			return err
-		}
-		refs[rec.id] = id
-	}
-	return env.Flush()
+	return nil
 }
 
-func resolveRef(env *orm.Env, refs map[string]int, ref string) (int, error) {
-	if ref == "base.user_admin" {
-		if ids := env.Store.Search("res.users", "login", "admin"); len(ids) > 0 {
-			return ids[0], nil
-		}
-		return 0, fmt.Errorf("ref %q: admin user not seeded yet", ref)
+// resolveRef resolves an XML ref: "module.name" through ir.model.data, or a
+// bare record id relative to this module's xmlids.
+func resolveRef(env *orm.Env, ref string) (int, error) {
+	full := ref
+	if !strings.Contains(ref, ".") {
+		full = moduleName + "." + ref
 	}
-	if id, ok := refs[ref]; ok {
-		return id, nil
+	_, id, err := env.Ref(full)
+	if err != nil {
+		return 0, err
 	}
-	return 0, fmt.Errorf("unknown ref %q", ref)
+	return id, nil
+}
+
+// xmlidTarget returns the existing record currently bound to full, its
+// noupdate flag, and whether a usable binding exists.
+func xmlidTarget(env *orm.Env, full string) (int, bool, bool) {
+	row, ok := env.LookupXMLID(full)
+	if !ok {
+		return 0, false, false
+	}
+	if _, exists := env.Store.Get(row.Model, row.ResID); !exists {
+		return 0, false, false
+	}
+	return row.ResID, row.NoUpdate, true
+}
+
+// bindXMLID registers moduleName.<name> for the record; failing to bind is
+// a seed error (the record would lose its identity/ownership).
+func bindXMLID(env *orm.Env, name, model string, id int, noupdate bool) error {
+	if err := env.SetXMLID(moduleName, name, model, id, noupdate); err != nil {
+		return fmt.Errorf("seed %s: bind xmlid: %w", name, err)
+	}
+	return nil
 }
 
 // naturalKeyID finds an existing record by the model's natural key.
@@ -255,9 +285,9 @@ func naturalKeyID(env *orm.Env, model string, vals orm.Attrs) int {
 	return 0
 }
 
-func convertFieldValue(env *orm.Env, model string, fd *orm.Field, xf xmlField, refs map[string]int) (any, error) {
+func convertFieldValue(env *orm.Env, model string, fd *orm.Field, xf xmlField) (any, error) {
 	if xf.ref != "" {
-		return resolveRef(env, refs, xf.ref)
+		return resolveRef(env, xf.ref)
 	}
 	text := xf.text
 	switch fd.Type {
@@ -283,10 +313,10 @@ func convertFieldValue(env *orm.Env, model string, fd *orm.Field, xf xmlField, r
 	}
 }
 
-func seedRecord(env *orm.Env, rec xmlRecord, refs map[string]int) (int, error) {
+func seedRecord(env *orm.Env, rec xmlRecord) error {
 	m := env.Reg.Models[rec.model]
 	if m == nil {
-		return 0, fmt.Errorf("seed %s: unknown model %q", rec.id, rec.model)
+		return fmt.Errorf("seed %s: unknown model %q", rec.id, rec.model)
 	}
 	vals := orm.Attrs{}
 	type evalField struct {
@@ -303,60 +333,80 @@ func seedRecord(env *orm.Env, rec xmlRecord, refs map[string]int) (int, error) {
 		}
 		fd := m.Fields[fieldName]
 		if fd == nil {
-			return 0, fmt.Errorf("seed %s: %s has no field %q", rec.id, rec.model, fieldName)
+			return fmt.Errorf("seed %s: %s has no field %q", rec.id, rec.model, fieldName)
 		}
 		if xf.eval != "" {
-			parsed, err := parseEvalLiteral(xf.eval, env, refs)
+			parsed, err := parseEvalLiteral(xf.eval, env)
 			if err != nil {
-				return 0, fmt.Errorf("seed %s field %s: %w", rec.id, fieldName, err)
+				return fmt.Errorf("seed %s field %s: %w", rec.id, fieldName, err)
 			}
 			evalFields = append(evalFields, evalField{fd, xf, parsed})
 			continue
 		}
-		v, err := convertFieldValue(env, rec.model, fd, xf, refs)
+		v, err := convertFieldValue(env, rec.model, fd, xf)
 		if err != nil {
-			return 0, fmt.Errorf("seed %s: %w", rec.id, err)
+			return fmt.Errorf("seed %s: %w", rec.id, err)
 		}
 		vals[fieldName] = v
 	}
+
+	full := moduleName + "." + rec.id
+	if id, storedNoUpdate, found := xmlidTarget(env, full); found {
+		noUpdate := storedNoUpdate || rec.noupdate
+		if !noUpdate {
+			if len(vals) > 0 {
+				if err := env.Write(rec.model, []int{id}, vals); err != nil {
+					return fmt.Errorf("seed %s (%s): %w", rec.id, rec.model, err)
+				}
+			}
+			for _, ef := range evalFields {
+				// many2many commands (4/6) replace/link idempotently;
+				// one2many create commands (0) would duplicate children,
+				// so they only run when the record is first created.
+				if ef.fd.Type != "many2many" {
+					continue
+				}
+				if err := applyEvalCommands(env, rec.model, id, ef.fd, ef.cmd); err != nil {
+					return fmt.Errorf("seed %s field %s: %w", rec.id, ef.fd.Name, err)
+				}
+			}
+		}
+		return bindXMLID(env, rec.id, rec.model, id, noUpdate)
+	}
+
+	// Legacy adoption: databases seeded before ir.model.data have the
+	// records but no external IDs yet.
 	if existing := naturalKeyID(env, rec.model, vals); existing != 0 {
-		return existing, nil
+		return bindXMLID(env, rec.id, rec.model, existing, rec.noupdate)
 	}
 	id, err := env.Create(rec.model, vals)
 	if err != nil {
-		return 0, fmt.Errorf("seed %s (%s): %w", rec.id, rec.model, err)
+		return fmt.Errorf("seed %s (%s): %w", rec.id, rec.model, err)
 	}
 	for _, ef := range evalFields {
 		if err := applyEvalCommands(env, rec.model, id, ef.fd, ef.cmd); err != nil {
-			return 0, fmt.Errorf("seed %s field %s: %w", rec.id, ef.fd.Name, err)
+			return fmt.Errorf("seed %s field %s: %w", rec.id, ef.fd.Name, err)
 		}
 	}
-	return id, nil
+	return bindXMLID(env, rec.id, rec.model, id, rec.noupdate)
 }
 
-func seedMenu(env *orm.Env, menu xmlMenu, refs map[string]int) (int, error) {
+func seedMenu(env *orm.Env, menu xmlMenu) error {
 	parentID := 0
 	if menu.parent != "" {
-		var ok bool
-		parentID, ok = refs[menu.parent]
-		if !ok {
-			return 0, fmt.Errorf("menu %s: unknown parent ref %q", menu.id, menu.parent)
+		var err error
+		parentID, err = resolveRef(env, menu.parent)
+		if err != nil {
+			return fmt.Errorf("menu %s: parent ref %q: %w", menu.id, menu.parent, err)
 		}
 	}
 	actionStr := ""
 	if menu.action != "" {
-		if aid, ok := refs[menu.action]; ok {
-			actionStr = fmt.Sprintf("ir.actions.act_window,%d", aid)
-		} else {
-			return 0, fmt.Errorf("menu %s: unknown action ref %q", menu.id, menu.action)
+		aid, err := resolveRef(env, menu.action)
+		if err != nil {
+			return fmt.Errorf("menu %s: action ref %q: %w", menu.id, menu.action, err)
 		}
-	}
-	for _, id := range env.Store.Search("ir.ui.menu", "name", menu.name) {
-		rec, _ := env.Store.Get("ir.ui.menu", id)
-		pid, _ := orm.ToInt(rec["parent_id"])
-		if pid == parentID {
-			return id, nil
-		}
+		actionStr = fmt.Sprintf("ir.actions.act_window,%d", aid)
 	}
 	vals := orm.Attrs{"name": menu.name, "sequence": menu.sequence}
 	if parentID != 0 {
@@ -365,11 +415,27 @@ func seedMenu(env *orm.Env, menu xmlMenu, refs map[string]int) (int, error) {
 	if actionStr != "" {
 		vals["action"] = actionStr
 	}
+	if id, storedNoUpdate, found := xmlidTarget(env, moduleName+"."+menu.id); found {
+		noUpdate := storedNoUpdate || menu.noupdate
+		if !noUpdate {
+			if err := env.Write("ir.ui.menu", []int{id}, vals); err != nil {
+				return fmt.Errorf("seed menu %s: %w", menu.id, err)
+			}
+		}
+		return bindXMLID(env, menu.id, "ir.ui.menu", id, noUpdate)
+	}
+	for _, id := range env.Store.Search("ir.ui.menu", "name", menu.name) {
+		rec, _ := env.Store.Get("ir.ui.menu", id)
+		pid, _ := orm.ToInt(rec["parent_id"])
+		if pid == parentID {
+			return bindXMLID(env, menu.id, "ir.ui.menu", id, menu.noupdate)
+		}
+	}
 	id, err := env.Create("ir.ui.menu", vals)
 	if err != nil {
-		return 0, fmt.Errorf("seed menu %s: %w", menu.id, err)
+		return fmt.Errorf("seed menu %s: %w", menu.id, err)
 	}
-	return id, nil
+	return bindXMLID(env, menu.id, "ir.ui.menu", id, menu.noupdate)
 }
 
 // --- restricted eval literal parser for demo data ---
@@ -384,9 +450,9 @@ type evalParser struct {
 	pos int
 }
 
-func parseEvalLiteral(expr string, env *orm.Env, refs map[string]int) (any, error) {
+func parseEvalLiteral(expr string, env *orm.Env) (any, error) {
 	p := &evalParser{s: expr}
-	v, err := p.parseValue(env, refs)
+	v, err := p.parseValue(env)
 	if err != nil {
 		return nil, err
 	}
@@ -403,7 +469,7 @@ func (p *evalParser) skipWS() {
 	}
 }
 
-func (p *evalParser) parseValue(env *orm.Env, refs map[string]int) (any, error) {
+func (p *evalParser) parseValue(env *orm.Env) (any, error) {
 	p.skipWS()
 	if p.pos >= len(p.s) {
 		return nil, fmt.Errorf("unexpected end of eval")
@@ -422,7 +488,7 @@ func (p *evalParser) parseValue(env *orm.Env, refs map[string]int) (any, error) 
 				p.pos++
 				return elems, nil
 			}
-			v, err := p.parseValue(env, refs)
+			v, err := p.parseValue(env)
 			if err != nil {
 				return nil, err
 			}
@@ -447,7 +513,7 @@ func (p *evalParser) parseValue(env *orm.Env, refs map[string]int) (any, error) 
 				p.pos++
 				return out, nil
 			}
-			kv, err := p.parseValue(env, refs)
+			kv, err := p.parseValue(env)
 			if err != nil {
 				return nil, err
 			}
@@ -460,7 +526,7 @@ func (p *evalParser) parseValue(env *orm.Env, refs map[string]int) (any, error) 
 				return nil, fmt.Errorf("expected ':' in eval dict")
 			}
 			p.pos++
-			vv, err := p.parseValue(env, refs)
+			vv, err := p.parseValue(env)
 			if err != nil {
 				return nil, err
 			}
@@ -496,7 +562,7 @@ func (p *evalParser) parseValue(env *orm.Env, refs map[string]int) (any, error) 
 			return nil, fmt.Errorf("expected '(' after ref in eval")
 		}
 		p.pos++
-		sv, err := p.parseValue(env, refs)
+		sv, err := p.parseValue(env)
 		if err != nil {
 			return nil, err
 		}
@@ -509,7 +575,7 @@ func (p *evalParser) parseValue(env *orm.Env, refs map[string]int) (any, error) 
 			return nil, fmt.Errorf("expected ')' after ref() argument")
 		}
 		p.pos++
-		id, err := resolveRef(env, refs, str)
+		id, err := resolveRef(env, str)
 		if err != nil {
 			return nil, err
 		}
