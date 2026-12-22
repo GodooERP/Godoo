@@ -16,10 +16,8 @@ func writeConf(t *testing.T, content string) string {
 }
 
 func TestDefaultsWithoutFile(t *testing.T) {
-	// No -c and no ~/.odoorc interference: point HOME-like discovery at the
-	// temp dir by using explicit -d only; if a real ~/.odoorc exists this
-	// test could pick it up, so assert only the port default when unset
-	// via CLI by checking HTTPPort range validity instead.
+	// Isolate home discovery so a real ~/.odoorc cannot leak into defaults.
+	t.Setenv("HOME", t.TempDir())
 	cfg, err := Load([]string{"-d", "godoo_backend", "-r", "godoo"})
 	if err != nil {
 		t.Fatal(err)
