@@ -28,9 +28,9 @@ var loginTemplate string
 
 // Server holds the dependencies of the web handlers.
 type Server struct {
-	Cfg      *config.Config
-	Registry *orm.Registry
-	Sessions session.Store
+	Cfg            *config.Config
+	Registry       *orm.Registry
+	Sessions       session.Store
 	NewEnvironment func() *orm.Env
 	// BeginTx, when set, runs each mutating RPC in one transaction
 	// (commit on success, rollback on error). Nil = autocommit env.
@@ -99,25 +99,45 @@ func (s *Server) Register(mux *http.ServeMux) {
 
 // SeedAdmin creates the initial company and admin user the first time the
 // database is initialized (mirrors Odoo base data: login "admin" with the
-// fixed default password "admin"). Idempotent: never resets an existing
-// admin's password.
+// fixed default password "admin", external IDs base.main_company and
+// base.user_admin). Idempotent: never resets an existing admin's password,
+// and backfills the base external IDs on databases seeded before
+// ir.model.data existed.
 func SeedAdmin(env *orm.Env) error {
 	if ids := env.Store.Search("res.users", "login", "admin"); len(ids) > 0 {
+		userID := ids[0]
+		if err := env.SetXMLID("base", "user_admin", "res.users", userID, true); err != nil {
+			return fmt.Errorf("seed admin xmlid: %w", err)
+		}
+		if user, ok := env.Store.Get("res.users", userID); ok {
+			if companyID, _ := orm.ToInt(user["company_id"]); companyID != 0 {
+				if err := env.SetXMLID("base", "main_company", "res.company", companyID, true); err != nil {
+					return fmt.Errorf("seed company xmlid: %w", err)
+				}
+			}
+		}
 		return nil
 	}
 	companyID, err := env.Create("res.company", orm.Attrs{"name": "My Company"})
 	if err != nil {
 		return fmt.Errorf("seed company: %w", err)
 	}
+	if err := env.SetXMLID("base", "main_company", "res.company", companyID, true); err != nil {
+		return fmt.Errorf("seed company xmlid: %w", err)
+	}
 	hash, err := auth.HashPassword("admin")
 	if err != nil {
 		return fmt.Errorf("hash admin password: %w", err)
 	}
-	if _, err := env.Create("res.users", orm.Attrs{
+	userID, err := env.Create("res.users", orm.Attrs{
 		"login": "admin", "password": hash, "name": "Administrator",
 		"company_id": companyID,
-	}); err != nil {
+	})
+	if err != nil {
 		return fmt.Errorf("seed admin user: %w", err)
+	}
+	if err := env.SetXMLID("base", "user_admin", "res.users", userID, true); err != nil {
+		return fmt.Errorf("seed admin xmlid: %w", err)
 	}
 	return nil
 }

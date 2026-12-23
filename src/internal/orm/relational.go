@@ -16,13 +16,14 @@ func (e *Env) AllIDs(model string) []int {
 }
 
 // DisplayName returns the record's display name: its "name" field when
-// present and non-empty, else Odoo's "model,id" fallback.
+// present and non-empty, else the stored display_name, else Odoo's
+// "model,id" fallback. Both fields resolve through `_inherits` delegation.
 func (e *Env) DisplayName(model string, id int) string {
-	if rec, ok := e.Store.Get(model, id); ok {
-		if s, _ := rec["name"].(string); s != "" {
+	if _, ok := e.Store.Get(model, id); ok {
+		if s, _ := e.Read(model, id, "name").(string); s != "" {
 			return s
 		}
-		if s, _ := rec["display_name"].(string); s != "" {
+		if s, _ := e.Read(model, id, "display_name").(string); s != "" {
 			return s
 		}
 	}
@@ -52,11 +53,15 @@ func NormalizeIDs(v any) []int {
 
 // FieldValue returns the API-visible value of one field:
 // many2one -> [id, display] or false; one2many -> [ids]; many2many -> [ids];
-// missing values -> false (Odoo's empty representation).
+// missing values -> false (Odoo's empty representation). Delegated proxy
+// fields resolve to the delegate record's storage.
 func (e *Env) FieldValue(model string, id int, field string) (any, error) {
 	m := e.Reg.Models[model]
 	if m == nil {
 		return nil, fmt.Errorf("unknown model %q", model)
+	}
+	if _, ok := e.Store.Get(model, id); !ok {
+		return nil, fmt.Errorf("%s#%d does not exist", model, id)
 	}
 	if field == "id" {
 		return id, nil
@@ -65,15 +70,18 @@ func (e *Env) FieldValue(model string, id int, field string) (any, error) {
 	if !ok {
 		return nil, fmt.Errorf("%s has no field %q", model, field)
 	}
-	rec, exists := e.Store.Get(model, id)
-	if !exists {
-		return nil, fmt.Errorf("%s#%d does not exist", model, id)
+	acc, ok := e.resolveAccess(model, id, field)
+	if !ok {
+		if fd.Type == "one2many" {
+			return []int{}, nil
+		}
+		return false, nil
 	}
-	raw, present := rec[field]
 	switch fd.Type {
 	case "many2one":
+		raw := e.Read(acc.Model, acc.ID, acc.Field)
 		idx, ok := ToInt(raw)
-		if !present || idx == 0 || !ok {
+		if !ok || idx == 0 {
 			return false, nil
 		}
 		comodel, _ := fd.Attrs["comodel"].(string)
@@ -81,17 +89,18 @@ func (e *Env) FieldValue(model string, id int, field string) (any, error) {
 	case "one2many":
 		comodel, _ := fd.Attrs["comodel"].(string)
 		inverse, _ := fd.Attrs["inverse"].(string)
-		ids := e.Search(comodel, inverse, id)
+		ids := e.Search(comodel, inverse, acc.ID)
 		if ids == nil {
 			ids = []int{}
 		}
 		return ids, nil
 	case "many2many":
-		return NormalizeIDs(raw), nil
+		return NormalizeIDs(e.Read(acc.Model, acc.ID, acc.Field)), nil
 	default:
-		if !present {
+		v := e.Read(acc.Model, acc.ID, acc.Field)
+		if v == nil {
 			return false, nil
 		}
-		return raw, nil
+		return v, nil
 	}
 }

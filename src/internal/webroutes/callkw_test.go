@@ -55,7 +55,7 @@ func callKW(t *testing.T, mux http.Handler, cookie *http.Cookie, model, method, 
 func seedAndLogin(t *testing.T) (*Server, http.Handler, *http.Cookie, func() *orm.Env) {
 	t.Helper()
 	srv, newEnv := testServer(t)
-	if err := SeedMetadata(newEnv(), srv.Registry.Loaded); err != nil {
+	if err := SeedMetadata(newEnv()); err != nil {
 		t.Fatal(err)
 	}
 	mux := http.NewServeMux()
@@ -434,6 +434,7 @@ func TestLoadMenus(t *testing.T) {
 		t.Fatalf("root menu = %v", menus["root"])
 	}
 	foundUsers := false
+	foundApps := false
 	for _, v := range menus {
 		m := v.(map[string]any)
 		if m["name"] == "Users" && m["actionModel"] == "ir.actions.act_window" {
@@ -444,15 +445,21 @@ func TestLoadMenus(t *testing.T) {
 				t.Fatalf("Users actionPath = %v, want false", m["actionPath"])
 			}
 		}
+		if m["name"] == "Apps" && m["actionModel"] == "ir.actions.act_window" {
+			foundApps = true
+		}
 		if m["name"] == "Settings" {
 			kids := m["children"].([]any)
-			if len(kids) != 1 {
-				t.Fatalf("Settings children = %v", kids)
+			if len(kids) != 2 {
+				t.Fatalf("Settings children = %v, want Users + Apps", kids)
 			}
 		}
 	}
 	if !foundUsers {
 		t.Fatalf("Users menu with action not found: %v", menus)
+	}
+	if !foundApps {
+		t.Fatalf("Apps menu with action not found: %v", menus)
 	}
 
 	// GET endpoint (used by the webclient bootstrap fetch).
@@ -462,5 +469,52 @@ func TestLoadMenus(t *testing.T) {
 	mux.ServeHTTP(rec, req)
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"root"`) {
 		t.Fatalf("GET load_menus = %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+// TestLoadMenusHidesDisabledModuleMenus: a menu whose act_window targets a
+// model absent from the registry (its module is disabled) is omitted until
+// the module is enabled again.
+func TestLoadMenusHidesDisabledModuleMenus(t *testing.T) {
+	_, mux, cookie, newEnv := seedAndLogin(t)
+	env := newEnv()
+	actID, err := env.Create("ir.actions.act_window", orm.Attrs{
+		"name": "Hidden App", "res_model": "disabled.model", "view_mode": "list",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.Create("ir.ui.menu", orm.Attrs{
+		"name": "Hidden App", "action": fmt.Sprintf("ir.actions.act_window,%d", actID),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	result, _ := callKW(t, mux, cookie, "ir.ui.menu", "load_menus", `[false]`, "{}")
+	for _, v := range result.(map[string]any) {
+		if m, ok := v.(map[string]any); ok && m["name"] == "Hidden App" {
+			t.Fatalf("menu for disabled model was served: %v", m)
+		}
+	}
+}
+
+// TestAppsViewsExposeEnableButtons checks the seeded Apps views for
+// ir.module.module carry the on-demand enable/disable buttons the list and
+// form renderers need.
+func TestAppsViewsExposeEnableButtons(t *testing.T) {
+	_, mux, cookie, _ := seedAndLogin(t)
+	result, _ := callKW(t, mux, cookie, "ir.module.module", "get_views",
+		`[[[null,"list"],[null,"form"]]]`, "{}")
+	views, ok := result.(map[string]any)["views"].(map[string]any)
+	if !ok {
+		t.Fatalf("get_views result = %v", result)
+	}
+	for _, kind := range []string{"list", "form"} {
+		v, _ := views[kind].(map[string]any)
+		arch, _ := v["arch"].(string)
+		for _, want := range []string{`name="button_install"`, `name="button_uninstall"`, `name="state"`} {
+			if !strings.Contains(arch, want) {
+				t.Fatalf("%s arch missing %s: %s", kind, want, arch)
+			}
+		}
 	}
 }

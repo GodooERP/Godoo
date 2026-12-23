@@ -1,0 +1,26 @@
+# Keep the Docker build context small: only src/ is needed.
+.git
+.gitignore
+.dockerignore
+.DS_Store
+.workbuddy
+.env
+.env.*
+docker/
+
+# Local-only reference material and build artifacts
+odoo19_clean/
+venv/
+Godoo.json
+bin/
+*.log
+*.tmp
+*.test
+*.out
+coverage.out
+*.prof
+*.pprof
+*.cov
+__pycache__/
+*.py[cod]
+node_modules/

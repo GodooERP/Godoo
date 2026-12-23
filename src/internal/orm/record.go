@@ -58,25 +58,31 @@ func (r Rec) Label() string {
 	return fmt.Sprintf("%s#%d", r.Model, r.ID)
 }
 
-// Rel returns records connected through this one-to-many field.
+// Rel returns records connected through this one-to-many field. Delegated
+// proxy o2m fields resolve against the delegate record.
 func (r Rec) Rel(field string) []Rec {
-	fieldDef := r.Env.Reg.Models[r.Model].Fields[field]
-	if fieldDef == nil {
+	acc, ok := r.Env.resolveAccess(r.Model, r.ID, field)
+	if !ok || acc.Def == nil || acc.Def.Type != "one2many" {
 		return nil
 	}
-	comodel, _ := fieldDef.Attrs["comodel"].(string)
-	inverse, _ := fieldDef.Attrs["inverse"].(string)
+	comodel, _ := acc.Def.Attrs["comodel"].(string)
+	inverse, _ := acc.Def.Attrs["inverse"].(string)
 
 	var records []Rec
-	for _, id := range r.Env.Search(comodel, inverse, r.ID) {
+	for _, id := range r.Env.Search(comodel, inverse, acc.ID) {
 		records = append(records, Rec{Env: r.Env, Model: comodel, ID: id})
 	}
 	return records
 }
 
-// Follow returns the record referenced by this many-to-one field.
+// Follow returns the record referenced by this many-to-one field. Works for
+// own and delegated proxy m2o fields alike (r.Get resolves delegation).
 func (r Rec) Follow(field string) Rec {
-	fieldDef := r.Env.Reg.Models[r.Model].Fields[field]
+	m := r.Env.Reg.Models[r.Model]
+	if m == nil {
+		return Rec{Env: r.Env}
+	}
+	fieldDef := m.Fields[field]
 	if fieldDef == nil {
 		return Rec{Env: r.Env, Model: "", ID: 0}
 	}
