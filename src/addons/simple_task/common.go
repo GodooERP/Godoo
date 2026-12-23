@@ -22,7 +22,8 @@ var Time = orm.Time
 var Whole = orm.Whole
 
 // init makes the simple_task module available to manifest-based addon
-// discovery (orm.DiscoverModules in cmd/server).
+// discovery (orm.DiscoverModules in cmd/server) and binds its boot seed.
 func init() {
 	orm.RegisterModule("simple_task", Module)
+	orm.RegisterSeed("simple_task", Seed)
 }

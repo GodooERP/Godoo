@@ -8,14 +8,35 @@ import (
 	"strings"
 )
 
-// External IDs (Python ir.model.data): "module.name" uniquely identifies
-// a record for import/export/sync. Data-file loading registers xmlids
-// via RegisterXMLID (upsert by (module, name)); export creates missing
-// ones on demand via EnsureXMLID, mirroring Python's __ensure_xml_id__
-// (__export__.<table>_<id>_<rand8>). There is deliberately no noupdate
-// flag: seeding always rebinds.
-
+// XMLIDModel is the external-identifier table shared by seeds (ir.model.data
+// rows), import/export/sync helpers and module uninstall cleanup.
 const XMLIDModel = "ir.model.data"
+
+// XMLID is one external identifier row (Odoo's ir.model.data): the stable
+// "module.name" handle for a record owned by a module. Seeds use it for
+// ref= / eval ref() resolution, SetXMLID keeps it in sync, and module
+// removal deletes the records it owns.
+type XMLID struct {
+	ID       int
+	Module   string
+	Name     string
+	Model    string
+	ResID    int
+	NoUpdate bool
+}
+
+// Full returns the dotted external identifier ("module.name").
+func (x XMLID) Full() string { return x.Module + "." + x.Name }
+
+// SplitXMLID splits an external identifier at its first dot; the name part
+// may itself contain dots, as in Odoo.
+func SplitXMLID(xmlid string) (module, name string, ok bool) {
+	module, name, ok = strings.Cut(xmlid, ".")
+	if !ok || module == "" || name == "" {
+		return "", "", false
+	}
+	return module, name, true
+}
 
 func completeXMLID(module, name string) string {
 	if module == "" {
@@ -39,14 +60,46 @@ func (e *Env) xmlidIDsByModuleName(module, name string) []int {
 	return out
 }
 
+func (e *Env) xmlidFromRecord(id int, rec Attrs) XMLID {
+	module, _ := rec["module"].(string)
+	name, _ := rec["name"].(string)
+	model, _ := rec["model"].(string)
+	resID, _ := ToInt(rec["res_id"])
+	noupdate, _ := rec["noupdate"].(bool)
+	return XMLID{ID: id, Module: module, Name: name, Model: model, ResID: resID, NoUpdate: noupdate}
+}
+
+// LookupXMLID resolves "module.name" through ir.model.data without
+// checking that the target record still exists.
+func (e *Env) LookupXMLID(xmlid string) (XMLID, bool) {
+	module, name, ok := SplitXMLID(xmlid)
+	if !ok {
+		return XMLID{}, false
+	}
+	return e.lookupXMLID(module, name)
+}
+
+func (e *Env) lookupXMLID(module, name string) (XMLID, bool) {
+	if e.Reg.Models[XMLIDModel] == nil {
+		return XMLID{}, false
+	}
+	for _, id := range e.xmlidIDsByModuleName(module, name) {
+		rec, ok := e.Store.Get(XMLIDModel, id)
+		if !ok {
+			continue
+		}
+		return e.xmlidFromRecord(id, rec), true
+	}
+	return XMLID{}, false
+}
+
 // XMLIDLookup resolves "module.name" to (model, res_id). Stale rows
 // whose target record no longer exists are ignored.
 func (e *Env) XMLIDLookup(xmlid string) (string, int, bool) {
-	i := strings.Index(xmlid, ".")
-	if i < 0 || e.Reg.Models[XMLIDModel] == nil {
+	module, name, ok := SplitXMLID(xmlid)
+	if !ok || e.Reg.Models[XMLIDModel] == nil {
 		return "", 0, false
 	}
-	module, name := xmlid[:i], xmlid[i+1:]
 	for _, id := range e.xmlidIDsByModuleName(module, name) {
 		rec, ok := e.Store.Get(XMLIDModel, id)
 		if !ok {
@@ -62,6 +115,74 @@ func (e *Env) XMLIDLookup(xmlid string) (string, int, bool) {
 		}
 	}
 	return "", 0, false
+}
+
+// Ref resolves an external identifier to its target model and record id,
+// the equivalent of Odoo's env.ref(xmlid). The target record must exist.
+func (e *Env) Ref(xmlid string) (string, int, error) {
+	row, ok := e.LookupXMLID(xmlid)
+	if !ok {
+		return "", 0, fmt.Errorf("external ID %q not found", xmlid)
+	}
+	if _, exists := e.Store.Get(row.Model, row.ResID); !exists {
+		return "", 0, fmt.Errorf("external ID %q points to missing %s#%d", xmlid, row.Model, row.ResID)
+	}
+	return row.Model, row.ResID, nil
+}
+
+// XMLIDFor returns the external identifier of a record (reverse lookup,
+// Odoo's ir.model.data._get_xmlid). When several identifiers point at the
+// same record the lexicographically smallest wins, for determinism.
+func (e *Env) XMLIDFor(model string, id int) (XMLID, bool) {
+	if e.Reg.Models[XMLIDModel] == nil {
+		return XMLID{}, false
+	}
+	var best XMLID
+	found := false
+	for _, rowID := range sortedRecordIDs(e.Store.All(XMLIDModel)) {
+		rec, ok := e.Store.Get(XMLIDModel, rowID)
+		if !ok {
+			continue
+		}
+		row := e.xmlidFromRecord(rowID, rec)
+		if row.Model != model || row.ResID != id {
+			continue
+		}
+		if !found || row.Full() < best.Full() {
+			best, found = row, true
+		}
+	}
+	return best, found
+}
+
+// SetXMLID binds "module.name" to (model, resID), creating the
+// ir.model.data row or re-pointing an existing one (idempotent). The target
+// record must exist. noupdate marks seed data whose fields survive reloads.
+func (e *Env) SetXMLID(module, name, model string, resID int, noupdate bool) error {
+	if module == "" || name == "" || model == "" {
+		return fmt.Errorf("set xmlid: module, name and model are required")
+	}
+	if e.Reg.Models[XMLIDModel] == nil {
+		return fmt.Errorf("set xmlid %s.%s: model %q is not loaded", module, name, XMLIDModel)
+	}
+	if _, ok := e.Store.Get(model, resID); !ok {
+		return fmt.Errorf("set xmlid %s.%s: target %s#%d does not exist", module, name, model, resID)
+	}
+	if row, ok := e.lookupXMLID(module, name); ok {
+		if row.Model == model && row.ResID == resID && row.NoUpdate == noupdate {
+			return nil
+		}
+		return e.Write(XMLIDModel, []int{row.ID}, Attrs{
+			"model": model, "res_id": resID, "noupdate": noupdate,
+			"complete_name": completeXMLID(module, name),
+		})
+	}
+	_, err := e.Create(XMLIDModel, Attrs{
+		"module": module, "name": name, "model": model,
+		"res_id": resID, "noupdate": noupdate,
+		"complete_name": completeXMLID(module, name),
+	})
+	return err
 }
 
 // RegisterXMLID upserts the (module, name) -> (model, res_id) mapping.
@@ -134,4 +255,88 @@ func (e *Env) EnsureXMLID(model string, resID int) (string, bool) {
 		return completeXMLID("__export__", name), true
 	}
 	return "", false
+}
+
+// cleanupModuleXMLIDs removes the external identifiers owned by module and
+// the records they point at, unless another external identifier (from a
+// different module) still references the same record. It is the data half
+// of disabling a module at boot. env must be composed with every model that
+// may be a removal target (ResolveEnablement builds a cleanup registry that
+// includes the modules being removed), so records are unlinked through the
+// ORM: delegate records and pending recomputes are handled like any other
+// unlink instead of deleting raw store rows.
+func cleanupModuleXMLIDs(env *Env, module string) (int, error) {
+	if env.Reg.Models[XMLIDModel] == nil {
+		return 0, nil
+	}
+	type target struct {
+		model string
+		id    int
+	}
+	all := env.Store.All(XMLIDModel)
+	rowIDs := sortedRecordIDs(all)
+	var ownedRows []int
+	var targets []target
+	seenTarget := map[target]bool{}
+	shared := map[target]bool{}
+	for _, rowID := range rowIDs {
+		rec, ok := env.Store.Get(XMLIDModel, rowID)
+		if !ok {
+			continue
+		}
+		row := env.xmlidFromRecord(rowID, rec)
+		if row.Model == "" || row.ResID == 0 {
+			continue
+		}
+		t := target{row.Model, row.ResID}
+		if row.Module == module {
+			ownedRows = append(ownedRows, rowID)
+			if !seenTarget[t] {
+				seenTarget[t] = true
+				targets = append(targets, t)
+			}
+		} else {
+			shared[t] = true
+		}
+	}
+	byModel := map[string][]int{}
+	var models []string
+	removed := 0
+	for _, t := range targets {
+		if shared[t] {
+			continue
+		}
+		if _, ok := env.Store.Get(t.model, t.id); !ok {
+			continue
+		}
+		if _, seen := byModel[t.model]; !seen {
+			models = append(models, t.model)
+		}
+		byModel[t.model] = append(byModel[t.model], t.id)
+		removed++
+	}
+	for _, model := range models {
+		ids := byModel[model]
+		sort.Ints(ids)
+		if env.Reg.Models[model] == nil {
+			// Target model is not part of this or any compiled module (a
+			// stale xmlid); fall back to a raw store delete.
+			for _, id := range ids {
+				if err := env.Store.Delete(model, id); err != nil {
+					return removed, fmt.Errorf("remove %s#%d owned by module %s: %w", model, id, module, err)
+				}
+			}
+			continue
+		}
+		if err := env.Unlink(model, ids); err != nil {
+			return removed, fmt.Errorf("remove %s owned by module %s: %w", model, module, err)
+		}
+	}
+	if len(ownedRows) > 0 {
+		sort.Ints(ownedRows)
+		if err := env.Unlink(XMLIDModel, ownedRows); err != nil {
+			return removed, fmt.Errorf("remove xmlid rows of module %s: %w", module, err)
+		}
+	}
+	return removed, nil
 }

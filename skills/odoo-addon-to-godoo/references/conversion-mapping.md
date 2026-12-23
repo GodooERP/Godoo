@@ -10,8 +10,8 @@ current API surface.
 ```
 src/addons/<snake_name>/
 ├── manifest.json          # {"name","depends":["base"],"modules":["<name>"],"package":"godoo/addons/<name>"}
-├── common.go              # DSL aliases + init(): orm.RegisterModule("<name>", Module)
-├── <module>.go            # Module(): Addon(name, depends, Define(...).Fields(...), ...)
+├── common.go              # DSL aliases + init(): orm.RegisterModule("<name>", Module); orm.RegisterSeed("<name>", Seed)
+├── <module>.go            # Module(): Addon(name, depends, Define(...).Fields(...), ...) (+ AutoInstall if default-on)
 ├── views.go               # go:embed views/*.xml data/*.xml + Seed(env)
 ├── views/<name>_views.xml # ir.ui.view / ir.actions.act_window / menuitem
 ├── data/<name>_data.xml   # records (noupdate="1" for demo)
@@ -19,7 +19,10 @@ src/addons/<snake_name>/
 ```
 
 The Go package name is not the directory name; the module name in
-`manifest.json` → `"modules"` → `RegisterModule` → `LoadRegistry` must match.
+`manifest.json` → `"modules"` → `RegisterModule` must match. Loading is
+on-demand: the addon is compiled in and discovered, but only composed into the
+registry when its persisted `ir.module.module` state says `installed` (enabled
+from Settings → Apps; applied at the next boot).
 
 ## Manifest
 
@@ -28,6 +31,7 @@ The Go package name is not the directory name; the module name in
 | `name` | `name` (module id; also the key registered in code) |
 | `depends` | `depends` (only modules present in Godoo: `base`, …) |
 | `data` / `demo` | Not listed; embedded and seeded by the Go seeder |
+| `auto_install` | `Module.AutoInstall = true` set in the Go `Module()` (enables the module on a fresh database; an existing `ir.module.module` row still wins) |
 | `version`, `license`, `author`, `installable` | Omit unless a consumer needs them; not used by discovery |
 | `assets` (JS/SCSS) | Out of scope unless ported into the embedded web client |
 
@@ -115,13 +119,46 @@ The seeder is the constraint. What `simple_task`'s seeder handles:
 - `<record>` for business models: scalar/string/selection/date fields,
   `ref="xmlid"`, restricted `eval=` literals (lists/tuples, dicts with string
   keys, numbers, strings, `ref('xmlid')` only — no Python expressions);
-- many2many `eval` commands `4` and `6`; one2many `eval` command `0` (create);
+  a bare `ref` (no dot) is resolved relative to the module, `base.user_admin`
+  and other dotted refs go through `ir.model.data`;
+- many2many `eval` commands `4` and `6`; one2many `eval` command `0` (create,
+  child bound to `<parent id>_<field>_<index>` in the module namespace; on
+  reseed existing children are resolved/adopted through those ids instead of
+  being recreated);
 - `<menuitem>` with `id`, `name`, `parent`, `action`, `sequence`
   (only `ir.actions.act_window,<id>` action refs);
 - views with `<templates>` kanban blocks inside `arch` are carried through as
   serialized XML;
-- natural-key idempotency: models by `name`/`login`, `act_window` by
-  `name`+`res_model`, `ir.ui.view` by `name`+`model`, menus by `name`+`parent`.
+- identity and reload: each `<record id="x">` / `<menuitem id="x">` is bound
+  to `<module>.x` in `ir.model.data`. Seed resolves by xmlid first, adopts a
+  legacy record by natural key (models `name`/`login`, `act_window`
+  `name`+`res_model`, views `name`+`model`, menus `name`+`parent`) only when
+  no xmlid exists, then creates. `noupdate="1"` (file `<odoo noupdate="1">`,
+  per-record override, or the stored row) preserves user edits and skips
+  refresh; regular records are updated from XML on each seed (scalar fields,
+  many2many commands, and one2many child ownership/adoption without duplicate
+  creation). Code-owned metadata (base actions, menus, system views) is
+  `noupdate=false` and rewritten on boot when it differs from code.
+
+## External IDs (`ir.model.data`)
+
+Godoo implements Odoo's external-identifier table in `base`:
+`ir.model.data` (`module`, `name`, `model`, `res_id`, `noupdate`, unique
+`module`+`name`) with helpers in `internal/orm/xmlid.go`:
+
+| Odoo | Godoo |
+|---|---|
+| `ir.model.data` row / xmlid | `ir.model.data` model; `orm.XMLID` values (`Full()` = `module.name`) |
+| `env.ref("module.name")` | `env.Ref(xmlid) (model, id, err)`; `env.LookupXMLID(xmlid)` for raw lookup |
+| `_get_xmlid()` | `env.XMLIDFor(model, id)` (reverse lookup; lexicographically smallest wins) |
+| create/update xmlid | `env.SetXMLID(module, name, model, resID, noupdate)` (idempotent, re-points in place) |
+| module data ownership | disabling a module at boot removes its xmlid rows and the target records not referenced by another module's xmlid |
+
+`base` seeds its own identifiers: `base.user_admin`, `base.main_company`,
+`base.action_res_users`, `base.action_ir_module_module`, `base.menu_settings`,
+`base.menu_users`, `base.menu_apps`, and `base.view_*` for the system views.
+`load_menus` returns the menu's `xmlid`. Seeds may reference these; do not
+look records up by login/name as a substitute for an xmlid.
 
 Not handled by that seeder / engine: `ir.ui.view` xpath inheritance in
 separate `<data>` records (view inheritance itself is resolved by `get_views`),
@@ -137,9 +174,11 @@ the embedded web client is Odoo 19.
 ## Wiring checklist
 
 1. `src/addons/<name>/manifest.json`
-2. `init()` registers the module factory under `manifest.modules[0]`
-3. `src/cmd/server/main.go`: blank/side-effect import + add name to the
-   `LoadRegistry` install list + call `Seed` after base seeds
+2. `init()` registers the module factory (`RegisterModule`) under
+   `manifest.modules[0]` and its boot seed (`RegisterSeed`)
+3. `src/cmd/server/main.go`: blank/side-effect import only — no install-list
+   edit and no direct `Seed` call; enablement is persisted state applied at
+   boot (Apps → Enable → reboot)
 4. `go test ./...` passes, including a registry load with the new module
 
 ## Known project-level gaps (as of the last source review)

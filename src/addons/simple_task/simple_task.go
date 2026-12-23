@@ -14,7 +14,7 @@ import (
 
 // Module returns the simple_task addon definition.
 func Module() *orm.Module {
-	return Addon("simple_task", []string{"base"},
+	mod := Addon("simple_task", []string{"base"},
 
 		Define("simple.category").Fields(
 			Str("name").Required(),
@@ -74,6 +74,10 @@ func Module() *orm.Module {
 				Attrs("currency_field", "currency_id"),
 		),
 	)
+	// Enabled by default on a fresh database (the reference business demo);
+	// the persisted ir.module.module state can still disable it.
+	mod.AutoInstall = true
+	return mod
 }
 
 // completeName walks the parent chain by name, so it is correct

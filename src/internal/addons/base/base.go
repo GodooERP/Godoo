@@ -5,6 +5,8 @@ package base
 
 import (
 	"fmt"
+	"sort"
+	"strings"
 	"time"
 
 	"godoo/internal/auth"
@@ -37,11 +39,35 @@ func Module() *orm.Module {
 			},
 		},
 		{
+			// External identifiers (Odoo ir.model.data): the stable
+			// "module.name" handle for a record owned by a module, used by
+			// seeds, ref= / env.Ref resolution and uninstall cleanup.
+			Name: "ir.model.data",
+			Fields: []orm.FieldDef{
+				{Name: "module", Type: "char", Attrs: orm.Attrs{"required": true}},
+				{Name: "name", Type: "char", Attrs: orm.Attrs{"required": true}},
+				{Name: "model", Type: "char", Attrs: orm.Attrs{"required": true}},
+				{Name: "res_id", Type: "integer"},
+				{Name: "complete_name", Type: "char"},
+				{Name: "noupdate", Type: "boolean", Attrs: orm.Attrs{"default": false}},
+			},
+			Methods: map[string]orm.Method{
+				"_check_unique": checkXMLIDUnique,
+			},
+			Constrains: []orm.Constraint{
+				{Fields: []string{"module", "name"}, Method: "_check_unique"},
+			},
+		},
+		{
 			Name: "ir.module.module",
 			Fields: []orm.FieldDef{
 				{Name: "name", Type: "char", Attrs: orm.Attrs{"required": true}},
 				{Name: "state", Type: "char", Attrs: orm.Attrs{"default": "uninstalled"}},
 				{Name: "latest_version", Type: "char"},
+			},
+			Methods: map[string]orm.Method{
+				"button_install":   moduleButtonInstall,
+				"button_uninstall": moduleButtonUninstall,
 			},
 		},
 		{
@@ -239,6 +265,30 @@ func Module() *orm.Module {
 	return &orm.Module{Name: "base", Models: models}
 }
 
+// checkXMLIDUnique is the (module, name) unique constraint on
+// ir.model.data: one external identifier can only point at one row.
+func checkXMLIDUnique(c *orm.Call, _ ...any) (any, error) {
+	for _, id := range c.IDs {
+		rec, ok := c.Env.Store.Get("ir.model.data", id)
+		if !ok {
+			continue
+		}
+		module, _ := rec["module"].(string)
+		name, _ := rec["name"].(string)
+		for _, other := range c.Env.Store.Search("ir.model.data", "module", module) {
+			if other == id {
+				continue
+			}
+			orec, ok := c.Env.Store.Get("ir.model.data", other)
+			if !ok || orec["name"] != name {
+				continue
+			}
+			return nil, orm.NewUserError("The external ID %q is already assigned.", module+"."+name)
+		}
+	}
+	return nil, nil
+}
+
 // actionGet implements res.users.action_get (Python:
 // env.ref('base.action_res_users_my').read()[0]): the act_window the web
 // client's "My Preferences" menu item opens, bound to the seeded
@@ -392,4 +442,168 @@ func computePartnerDisplayName(c *orm.Call, _ ...any) (any, error) {
 		out[id] = name
 	}
 	return out, nil
+}
+
+// moduleReloadAction asks the web client to reload after a module state
+// change (pending changes take effect at the next server start).
+func moduleReloadAction() map[string]any {
+	return map[string]any{"type": "ir.actions.client", "tag": "reload"}
+}
+
+// moduleButtonInstall implements ir.module.module.button_install: it flags
+// the module (and any dependencies not yet enabled) as "to install". The
+// registry is composed once at boot, so the module's models and seed become
+// active on the next server start.
+func moduleButtonInstall(c *orm.Call, _ ...any) (any, error) {
+	for _, id := range c.IDs {
+		rec, ok := c.Env.Store.Get("ir.module.module", id)
+		if !ok {
+			return nil, orm.NewUserError("Module record %d does not exist.", id)
+		}
+		name, _ := rec["name"].(string)
+		if err := flagModuleToInstall(c.Env, name); err != nil {
+			return nil, err
+		}
+	}
+	return moduleReloadAction(), nil
+}
+
+// flagModuleToInstall marks name and its transitive dependencies as
+// "to install" unless they are already enabled.
+func flagModuleToInstall(env *orm.Env, root string) error {
+	queue := []string{root}
+	seen := map[string]bool{}
+	for len(queue) > 0 {
+		name := queue[0]
+		queue = queue[1:]
+		if seen[name] {
+			continue
+		}
+		seen[name] = true
+		deps, known := env.Reg.Available[name]
+		if !known {
+			return orm.NewUserError("Module %q is not available in this build.", name)
+		}
+		id, state, found := moduleRow(env, name)
+		switch {
+		case !found:
+			if _, err := env.Create("ir.module.module", orm.Attrs{
+				"name": name, "state": orm.ModuleToInstall,
+			}); err != nil {
+				return err
+			}
+		case state == orm.ModuleUninstalled || state == orm.ModuleToRemove:
+			if err := env.Write("ir.module.module", []int{id}, orm.Attrs{
+				"state": orm.ModuleToInstall,
+			}); err != nil {
+				return err
+			}
+		}
+		queue = append(queue, deps...)
+	}
+	return nil
+}
+
+// moduleButtonUninstall implements ir.module.module.button_uninstall: an
+// installed module becomes "to remove" (applied at the next boot), a
+// pending "to install" module simply reverts to "uninstalled". base and
+// modules required by an enabled module cannot be disabled.
+func moduleButtonUninstall(c *orm.Call, _ ...any) (any, error) {
+	for _, id := range c.IDs {
+		rec, ok := c.Env.Store.Get("ir.module.module", id)
+		if !ok {
+			return nil, orm.NewUserError("Module record %d does not exist.", id)
+		}
+		name, _ := rec["name"].(string)
+		if name == "base" {
+			return nil, orm.NewUserError("The base module cannot be uninstalled.")
+		}
+		if _, known := c.Env.Reg.Available[name]; !known {
+			return nil, orm.NewUserError("Module %q is not available in this build.", name)
+		}
+		state, _ := rec["state"].(string)
+		switch state {
+		case orm.ModuleUninstalled, orm.ModuleToRemove:
+			continue
+		case orm.ModuleToInstall:
+			if err := c.Env.Write("ir.module.module", []int{id}, orm.Attrs{
+				"state": orm.ModuleUninstalled,
+			}); err != nil {
+				return nil, err
+			}
+		case orm.ModuleInstalled:
+			if req := enabledDependents(c.Env, name); len(req) > 0 {
+				return nil, orm.NewUserError("Cannot uninstall %q: it is required by %s.", name, strings.Join(req, ", "))
+			}
+			if err := c.Env.Write("ir.module.module", []int{id}, orm.Attrs{
+				"state": orm.ModuleToRemove,
+			}); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return moduleReloadAction(), nil
+}
+
+// moduleRow finds the first ir.module.module record for name.
+func moduleRow(env *orm.Env, name string) (id int, state string, found bool) {
+	for _, rid := range env.Store.Search("ir.module.module", "name", name) {
+		rec, ok := env.Store.Get("ir.module.module", rid)
+		if !ok {
+			continue
+		}
+		st, _ := rec["state"].(string)
+		return rid, st, true
+	}
+	return 0, "", false
+}
+
+// enabledDependents returns the enabled (installed or to install) modules
+// that depend on target, directly or transitively.
+func enabledDependents(env *orm.Env, target string) []string {
+	rows := map[string]string{}
+	for _, rec := range env.Store.All("ir.module.module") {
+		name, _ := rec["name"].(string)
+		state, _ := rec["state"].(string)
+		if name != "" {
+			rows[name] = state
+		}
+	}
+	var out []string
+	for name, state := range rows {
+		if name == target {
+			continue
+		}
+		if state != orm.ModuleInstalled && state != orm.ModuleToInstall {
+			continue
+		}
+		if dependsOn(env.Reg.Available, name, target) {
+			out = append(out, name)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// dependsOn reports whether from (transitively) depends on target in the
+// full available-module graph.
+func dependsOn(available map[string][]string, from, target string) bool {
+	seen := map[string]bool{from: true}
+	var walk func(name string) bool
+	walk = func(name string) bool {
+		for _, dep := range available[name] {
+			if dep == target {
+				return true
+			}
+			if seen[dep] {
+				continue
+			}
+			seen[dep] = true
+			if walk(dep) {
+				return true
+			}
+		}
+		return false
+	}
+	return walk(from)
 }

@@ -23,8 +23,15 @@ an Odoo addon or module to Godoo, writing a Godoo business module, "Godoo 模块
    strings. Python-only behaviours (server actions, stored `domain`/`context`
    expressions, cron code, QWeb evaluation) must return an explicit error or be
    declared out of scope — never approximated with `eval`/reflection tricks.
-2. **Compiled modules, single boot.** Modules are Go code composed once by
-   `LoadRegistry`; reboot to change the installed set. No dynamic loading.
+2. **Compiled modules, boot-time composition, on-demand enablement.** Every
+   addon package is compiled into the binary and registered via
+   `RegisterModule`; whether it is loaded is decided by its persisted
+   `ir.module.module` state (`installed` / `to install` / `to remove` /
+   `uninstalled`), reconciled once at boot by `orm.ResolveEnablement` (see
+   `src/internal/orm/enablement.go`). Enable or disable a module from the
+   Apps screen (`button_install` / `button_uninstall`) and reboot to apply —
+   never load modules dynamically at request time. Disabling a module removes
+   the records owned by its `ir.model.data` external identifiers.
 3. **One database.** Never touch the Python reference database (`odoo19_clean`).
 4. **Read the live source before writing code.** This skill carries the process,
    not the API catalogue; the DSL and allowed field types evolve. Treat
@@ -52,8 +59,9 @@ Read `__manifest__.py`, `models/*.py`, `views/*.xml`, `data/*.xml`, `demo/*.xml`
   widgets/assets, workflow/onchange Python code, `fields.*` without a Godoo
   counterpart).
 
-Decide `depends` against installed Godoo modules (`base` is the only framework
-module today; `simple_task` is a demo, not a dependency). Ask the user only
+Decide `depends` against compiled Godoo modules (`base` is the only framework
+module today; `simple_task` is a demo, not a dependency). The module graph is
+`registry.Available` — every discovered addon, enabled or not. Ask the user only
 when scope or unsupported-behaviour handling is genuinely ambiguous.
 
 ### 1. Map models to the Go DSL
@@ -67,10 +75,13 @@ Create `src/addons/<snake_name>/`:
   Extend(...), Mixin(...))`; computed helpers take `orm.Rec` and return a value;
   constraints via `.Check(fn, fields...)`; actions/state transitions via
   `.Action` / `.Transition` / `.Before` / `.After`; keep Odoo public method
-  names (`action_confirm`, etc.) so RPC callers still resolve.
+  names (`action_confirm`, etc.) so RPC callers still resolve. Set
+  `mod.AutoInstall = true` (before returning) only if the module should be
+  enabled automatically on a fresh database, as `simple_task` does.
 - `common.go` — local aliases for the DSL constructors used by the module plus
-  `init() { orm.RegisterModule("<name>", Module) }`. Only alias what the module
-  uses; check `internal/orm` for the current constructor names before aliasing.
+  `init() { orm.RegisterModule("<name>", Module); orm.RegisterSeed("<name>", Seed) }`.
+  Only alias what the module uses; check `internal/orm` for the current
+  constructor names before aliasing.
 
 Keep model logic in typed Go; read values through `Rec.Str/Num/Int/Bool/Rel/
 Follow` and write via `Rec.Set` or `Call` APIs — never assume JSONB round-trips
@@ -84,20 +95,34 @@ preserve Go numeric types.
   seeding layer from `src/addons/simple_task/views.go` (the XML subset it
   supports is limited — see the mapping reference) or factor a shared seeder
   only when a second module truly needs it.
-- Seed must be idempotent across reboots (natural-key lookup / xmlid reuse).
-  Verify two consecutive `Seed` calls do not duplicate records.
+- Seed must be idempotent across reboots and identify every record by an
+  external ID `<module>.<record id>` in `ir.model.data` (the xmlid
+  equivalent): bind with `env.SetXMLID`, resolve `ref=` / `eval ref('xmlid')`
+  through `env.Ref` (never special-case logins or keep a local refs map).
+  Records flagged `noupdate="1"` keep user edits across seeds; the rest are
+  refreshed from XML. Legacy records without an xmlid are adopted by natural
+  key once and then bound. Records nested under a parent via one2many
+  `eval` create commands also need ownership: derive a deterministic child
+  id (`<parent id>_<field>_<index>`) and bind it too, otherwise disabling
+  the module removes the parent and leaves orphan children. Verify two
+  consecutive `Seed` calls do not duplicate records.
 - Views referencing fields that do not exist yet fail at seed/spec time; either
   port the field (even as a deferred stub, as `simple_task` does for binaries)
   or trim the view and record the gap.
 
-### 3. Wire the module into the server
+### 3. Compile the module into the server
 
-1. Import the addon package for its `init` registration in `src/cmd/server/main.go`.
-2. Append the module name to the `LoadRegistry(..., []string{...})` install list,
-   in dependency order.
-3. Call its `Seed(env)` after the base admin/metadata seeds.
-4. Confirm no duplicate module name across `./addons` and `./internal/addons`
-   (discovery treats duplicates as an error).
+1. Import the addon package in `src/cmd/server/main.go` (a blank import when
+   only `init()` registration is needed) so its `init` runs.
+2. Confirm `manifest.json` `name` / `modules`, `RegisterModule`, `RegisterSeed`
+   and `Module.Depends` agree; discovery treats duplicate module names across
+   `./addons` and `./internal/addons` as an error.
+3. Wiring is registration only — do not add the name to any `LoadRegistry`
+   install list and do not call `Seed` from `main.go`. A fresh database leaves
+   the module `uninstalled` unless `Module.AutoInstall` is set; enable it from
+   Settings → Apps (`button_install` → state `to install`) and reboot, then
+   `ResolveEnablement` composes it and `cmd/server` runs its registered seed in
+   dependency order.
 
 ### 4. Verify before reporting
 

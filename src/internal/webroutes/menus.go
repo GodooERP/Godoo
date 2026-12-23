@@ -27,6 +27,9 @@ func buildWebMenus(env *orm.Env) map[string]any {
 		name, _ := rec["name"].(string)
 		parent, _ := orm.ToInt(rec["parent_id"])
 		action, _ := rec["action"].(string)
+		if menuTargetsDisabledModel(env, action) {
+			continue
+		}
 		seq, _ := orm.ToInt(rec["sequence"])
 		icon, _ := rec["web_icon"].(string)
 		menus = append(menus, menuRec{id, name, parent, action, seq, icon})
@@ -129,9 +132,13 @@ func buildWebMenus(env *orm.Env) map[string]any {
 		for _, k := range children[m.id] {
 			kids = append(kids, k)
 		}
+		xmlid := ""
+		if row, ok := env.XMLIDFor("ir.ui.menu", m.id); ok {
+			xmlid = row.Full()
+		}
 		entry := map[string]any{
 			"id": m.id, "name": m.name, "children": kids,
-			"appID": appID, "xmlid": "",
+			"appID": appID, "xmlid": xmlid,
 			"actionID": actionIDAny, "actionModel": actionModelAny,
 			"actionPath": actionPathAny,
 			"webIcon":    icon, "webIconData": nil, "webIconDataMimetype": nil,
@@ -149,6 +156,26 @@ func (s *Server) handleLoadMenus(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	_ = json.NewEncoder(w).Encode(buildWebMenus(s.NewEnvironment()))
+}
+
+// menuTargetsDisabledModel reports whether a menu's action points at a model
+// that is not composed into the registry because its module is disabled, so
+// the menu is omitted until the module is enabled again.
+func menuTargetsDisabledModel(env *orm.Env, action string) bool {
+	parts := strings.SplitN(action, ",", 2)
+	if len(parts) != 2 || strings.TrimSpace(parts[0]) != "ir.actions.act_window" {
+		return false
+	}
+	id, err := strconv.Atoi(strings.TrimSpace(parts[1]))
+	if err != nil {
+		return false
+	}
+	rec, ok := env.Store.Get("ir.actions.act_window", id)
+	if !ok {
+		return false
+	}
+	model, _ := rec["res_model"].(string)
+	return model != "" && env.Reg.Models[model] == nil
 }
 
 func (s *Server) handleWebManifest(w http.ResponseWriter, r *http.Request) {
