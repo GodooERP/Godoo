@@ -19,19 +19,13 @@ func init() {
 
 // Module returns the base framework module.
 func Module() *orm.Module {
-	return &orm.Module{Name: "base", Models: []orm.ModelDef{
+	models := []orm.ModelDef{
 		{
 			Name: "res.currency",
 			Fields: []orm.FieldDef{
 				{Name: "name", Type: "char", Attrs: orm.Attrs{"required": true}},
 				{Name: "symbol", Type: "char"},
 				{Name: "active", Type: "boolean", Attrs: orm.Attrs{"default": true}},
-			},
-		},
-		{
-			Name: "res.company",
-			Fields: []orm.FieldDef{
-				{Name: "name", Type: "char", Attrs: orm.Attrs{"required": true}},
 			},
 		},
 		{
@@ -84,30 +78,139 @@ func Module() *orm.Module {
 				{Name: "web_icon", Type: "char"},
 			},
 		},
+
 		{
-			Name: "res.users",
+			// Abstract image mixin (Odoo avatar.mixin). Values are stored as
+			// provided (base64); image resizing / derived avatars belong to
+			// the binary pipeline and are deferred, so the avatar_* fields
+			// share image_1920's contract for now.
+			Name: "avatar.mixin",
 			Fields: []orm.FieldDef{
-				{Name: "login", Type: "char", Attrs: orm.Attrs{"required": true}},
-				{Name: "password", Type: "char"},
-				{Name: "name", Type: "char"},
-				{Name: "lang", Type: "char", Attrs: orm.Attrs{"default": "en_US"}},
-				{Name: "active", Type: "boolean", Attrs: orm.Attrs{"default": true}},
-				{Name: "company_id", Type: "many2one", Attrs: orm.Attrs{"comodel": "res.company"}},
-				{Name: "partner_id", Type: "many2one", Attrs: orm.Attrs{"comodel": "res.partner"}},
-				{Name: "tz", Type: "char", Attrs: orm.Attrs{"default": "UTC"}},
-				{Name: "tz_offset", Type: "char", Attrs: orm.Computed("_compute_tz_offset", "tz")},
-				// Image fields (image mixin in Python); values are binary
-				// data/URLs later — present so web_read specs succeed.
+				{Name: "image_1920", Type: "image"},
 				{Name: "avatar_128", Type: "image"},
 				{Name: "avatar_256", Type: "image"},
 				{Name: "avatar_512", Type: "image"},
 				{Name: "avatar_1024", Type: "image"},
-				{Name: "image_1920", Type: "image"},
-				// Preferences-form fields (email/phone/signature are
-				// partner-related in Python; plain fields here).
+			},
+		},
+		{
+			Name: "res.partner.category",
+			Fields: []orm.FieldDef{
+				{Name: "name", Type: "char", Attrs: orm.Attrs{"required": true}},
+				{Name: "active", Type: "boolean", Attrs: orm.Attrs{"default": true}},
+				{Name: "color", Type: "integer", Attrs: orm.Attrs{"default": 0}},
+			},
+		},
+		{
+			Name:    "res.partner",
+			Inherit: []string{"avatar.mixin"},
+			Fields: []orm.FieldDef{
+				{Name: "name", Type: "char", Attrs: orm.Attrs{"required": true, "string": "Name"}},
+				{Name: "display_name", Type: "char", Attrs: orm.Computed("_compute_display_name", "name", "email")},
+				{Name: "active", Type: "boolean", Attrs: orm.Attrs{"default": true}},
+				{
+					Name: "type", Type: "selection", Attrs: orm.Attrs{
+						"default": "contact",
+						"selection": []any{
+							[]any{"contact", "Contact"},
+							[]any{"invoice", "Invoice Address"},
+							[]any{"delivery", "Delivery Address"},
+							[]any{"other", "Other Address"},
+						},
+					},
+				},
+				{
+					Name: "company_type", Type: "selection", Attrs: orm.Attrs{
+						"default": "person",
+						"selection": []any{
+							[]any{"person", "Individual"},
+							[]any{"company", "Company"},
+						},
+					},
+				},
+				{Name: "is_company", Type: "boolean", Attrs: orm.Computed("_compute_is_company", "company_type")},
 				{Name: "email", Type: "char"},
 				{Name: "phone", Type: "char"},
+				{Name: "mobile", Type: "char"},
+				{Name: "street", Type: "char"},
+				{Name: "street2", Type: "char"},
+				{Name: "city", Type: "char"},
+				{Name: "zip", Type: "char"},
+				{Name: "function", Type: "char", Attrs: orm.Attrs{"string": "Job Position"}},
+				{Name: "vat", Type: "char"},
+				{Name: "website", Type: "char"},
+				{Name: "ref", Type: "char"},
+				{Name: "comment", Type: "text"},
 				{Name: "signature", Type: "text"},
+				{Name: "parent_id", Type: "many2one", Attrs: orm.Attrs{"comodel": "res.partner", "string": "Related Company"}},
+				{
+					Name: "child_ids", Type: "one2many",
+					Attrs: orm.Attrs{"comodel": "res.partner", "inverse": "parent_id", "string": "Contact"},
+				},
+				{
+					Name: "commercial_partner_id", Type: "many2one",
+					Attrs: orm.With(
+						orm.Computed("_compute_commercial_partner_id", "parent_id", "is_company", "parent_id.is_company"),
+						"comodel", "res.partner", "string", "Commercial Entity"),
+				},
+				{Name: "company_id", Type: "many2one", Attrs: orm.Attrs{"comodel": "res.company"}},
+				{
+					Name: "category_id", Type: "many2many",
+					Attrs: orm.Attrs{"comodel": "res.partner.category", "string": "Tags"},
+				},
+				{
+					Name: "user_ids", Type: "one2many",
+					Attrs: orm.Attrs{"comodel": "res.users", "inverse": "partner_id"},
+				},
+			},
+			Methods: map[string]orm.Method{
+				"_compute_is_company":            computeIsCompany,
+				"_compute_commercial_partner_id": computeCommercialPartnerID,
+				"_compute_display_name":          computePartnerDisplayName,
+			},
+		},
+
+		{
+			// res.company _inherits res.partner via partner_id: company
+			// identity/contact fields (name, email, address, ...) live on
+			// the partner record and are exposed as delegated proxy fields.
+			// Declared after res.partner: LoadRegistry installs `_inherits`
+			// as each definition is applied, so the delegate target must
+			// already exist.
+			Name:      "res.company",
+			Delegates: map[string]string{"res.partner": "partner_id"},
+			Fields: []orm.FieldDef{
+				{
+					Name: "partner_id", Type: "many2one",
+					Attrs: orm.Attrs{
+						"comodel": "res.partner", "required": true,
+						"ondelete": "cascade", "string": "Partner",
+					},
+				},
+			},
+		},
+		{
+			// res.users _inherits res.partner via partner_id: contact
+			// fields (name, email, phone, signature, images) live on the
+			// partner record and are exposed as delegated proxy fields;
+			// only authentication/preference fields stay local.
+			Name:      "res.users",
+			Delegates: map[string]string{"res.partner": "partner_id"},
+			Fields: []orm.FieldDef{
+				{Name: "login", Type: "char", Attrs: orm.Attrs{"required": true}},
+				{Name: "password", Type: "char"},
+				{
+					Name: "partner_id", Type: "many2one",
+					Attrs: orm.Attrs{
+						"comodel": "res.partner", "required": true,
+						"ondelete": "cascade", "string": "Related Partner",
+					},
+				},
+				{Name: "lang", Type: "char", Attrs: orm.Attrs{"default": "en_US"}},
+				{Name: "active", Type: "boolean", Attrs: orm.Attrs{"default": true}},
+				{Name: "company_id", Type: "many2one", Attrs: orm.Attrs{"comodel": "res.company"}},
+				{Name: "tz", Type: "char", Attrs: orm.Attrs{"default": "UTC"}},
+				{Name: "tz_offset", Type: "char", Attrs: orm.Computed("_compute_tz_offset", "tz")},
 			},
 			Methods: map[string]orm.Method{
 				"action_get":                 actionGet,
@@ -132,7 +235,8 @@ func Module() *orm.Module {
 				{Fields: []string{"new_password", "confirm_password"}, Method: "_check_password_confirmation"},
 			},
 		},
-	}}
+	}
+	return &orm.Module{Name: "base", Models: models}
 }
 
 // actionGet implements res.users.action_get (Python:
@@ -235,4 +339,57 @@ func changePassword(c *orm.Call, _ ...any) (any, error) {
 		"type": "ir.actions.client",
 		"tag":  "reload",
 	}, nil
+}
+
+// computeIsCompany derives the stored is_company flag from company_type
+// (Odoo exposes both; company_type is the editable source of truth here
+// because static Godoo has no inverse compute).
+func computeIsCompany(c *orm.Call, _ ...any) (any, error) {
+	out := make(map[int]any, len(c.IDs))
+	for _, id := range c.IDs {
+		r := orm.Rec{Env: c.Env, Model: "res.partner", ID: id}
+		out[id] = r.Str("company_type") == "company"
+	}
+	return out, nil
+}
+
+// computeCommercialPartnerID walks up parent_id until a company (or the
+// chain root) is reached, mirroring Odoo's commercial_partner_id: a
+// company is its own commercial entity, and a contact inherits the
+// commercial entity of its parent chain.
+func computeCommercialPartnerID(c *orm.Call, _ ...any) (any, error) {
+	out := make(map[int]any, len(c.IDs))
+	for _, id := range c.IDs {
+		target := id
+		cur := id
+		for depth := 0; depth < 64; depth++ {
+			r := orm.Rec{Env: c.Env, Model: "res.partner", ID: cur}
+			parent := r.Int("parent_id")
+			if r.Bool("is_company") || parent == 0 {
+				target = cur
+				break
+			}
+			cur = parent
+		}
+		out[id] = target
+	}
+	return out, nil
+}
+
+// computePartnerDisplayName mirrors Odoo's fallback: name, then email,
+// then the model,id default.
+func computePartnerDisplayName(c *orm.Call, _ ...any) (any, error) {
+	out := make(map[int]any, len(c.IDs))
+	for _, id := range c.IDs {
+		r := orm.Rec{Env: c.Env, Model: "res.partner", ID: id}
+		name := r.Str("name")
+		if name == "" {
+			name = r.Str("email")
+		}
+		if name == "" {
+			name = fmt.Sprintf("res.partner,%d", id)
+		}
+		out[id] = name
+	}
+	return out, nil
 }
